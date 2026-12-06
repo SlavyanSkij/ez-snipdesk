@@ -13,6 +13,7 @@ $arguments = @(
     '/target:winexe'
     '/optimize+'
     '/platform:anycpu'
+    '/reference:System.Net.Http.dll'
     ('/win32manifest:' + (Join-Path $PSScriptRoot 'src\EZSnipDesk.manifest'))
     ('/win32icon:' + (Join-Path $PSScriptRoot 'assets\ez-snipdesk.ico'))
     ('/out:' + $executable)
