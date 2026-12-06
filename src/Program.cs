@@ -1,5 +1,7 @@
 ﻿using System;
 using System.Globalization;
+using System.ComponentModel;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
@@ -12,9 +14,9 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle(Brand.Name)]
 [assembly: AssemblyProduct(Brand.Name)]
 [assembly: AssemblyDescription(Brand.Name)]
-[assembly: AssemblyVersion("0.9.0.0")]
-[assembly: AssemblyFileVersion("0.9.0.0")]
-[assembly: AssemblyInformationalVersion("0.9")]
+[assembly: AssemblyVersion("0.10.0.0")]
+[assembly: AssemblyFileVersion("0.10.0.0")]
+[assembly: AssemblyInformationalVersion("0.10")]
 
 internal static class Brand
 {
@@ -51,6 +53,9 @@ internal sealed class TrayApp : ApplicationContext
     private readonly ContextMenuStrip menu;
     private readonly ToolStripMenuItem screenChoice;
     private readonly ToolStripMenuItem editorSetting;
+    private readonly ToolStripMenuItem updateSetting;
+    private readonly UpdateNotifications updates;
+    private Uri offeredUpdatePage;
     private readonly ToolStripMenuItem areaItem;
     private readonly ToolStripMenuItem fullItem;
     private HotkeySettings hotkeySettings;
@@ -129,10 +134,13 @@ internal sealed class TrayApp : ApplicationContext
             Checked = File.Exists(Path.Combine(settingsDirectory, "region-editor.enabled"))
         };
         editorSetting.Click += delegate { ToggleRegionEditor(); };
+        updateSetting = new ToolStripMenuItem("Уведомления об обновлениях");
+        updateSetting.Click += delegate { ToggleUpdateNotifications(); };
         menu.Items.AddRange(new ToolStripItem[]
         {
             areaItem, fullItem, screenChoice, new ToolStripSeparator(), editorSetting,
             new ToolStripMenuItem("Горячие клавиши…", null, delegate { OpenHotkeySettings(); }),
+            updateSetting,
             new ToolStripMenuItem("Выход", null, delegate { ExitThread(); })
         });
 
@@ -149,6 +157,11 @@ internal sealed class TrayApp : ApplicationContext
             if (e.Button == MouseButtons.Left)
                 QueueCapture(true);
         };
+
+        updates = new UpdateNotifications(settingsDirectory, typeof(TrayApp).Assembly.GetName().Version,
+            GitHubReleases.GetLatestAsync, () => !capturing && hotkeySettings == null && !menu.Visible, ShowUpdateNotification);
+        updateSetting.Checked = updates.Enabled;
+        tray.BalloonTipClicked += delegate { OpenUpdatePage(); };
 
         if (!hotkeys.AreaRegistered || !hotkeys.FullRegistered)
         {
@@ -392,8 +405,44 @@ internal sealed class TrayApp : ApplicationContext
         }
     }
 
+    private void ToggleUpdateNotifications()
+    {
+        bool enabled = !updates.Enabled;
+        bool saved = updates.SetEnabled(enabled);
+        updateSetting.Checked = updates.Enabled;
+        if (!enabled)
+            offeredUpdatePage = null;
+        if (!saved)
+            ShowIssue("Настройка уведомлений действует до закрытия программы. Сохранить её не удалось.");
+    }
+
+    private void ShowUpdateNotification(UpdateRelease release)
+    {
+        offeredUpdatePage = release.Page;
+        tray.ShowBalloonTip(7000, Brand.Name + " " + release.Name,
+            "Вышла новая версия. Нажми, чтобы открыть страницу обновления на GitHub.", ToolTipIcon.Info);
+    }
+
+    private void OpenUpdatePage()
+    {
+        Uri page = offeredUpdatePage;
+        offeredUpdatePage = null;
+        if (page == null)
+            return;
+
+        try
+        {
+            Process.Start(new ProcessStartInfo(page.AbsoluteUri) { UseShellExecute = true });
+        }
+        catch (Win32Exception)
+        {
+            ShowIssue("Не удалось открыть страницу обновления на GitHub.");
+        }
+    }
+
     private void ShowIssue(string message)
     {
+        offeredUpdatePage = null;
         tray.ShowBalloonTip(5000, Brand.Name, message, ToolTipIcon.Warning);
     }
 
@@ -401,6 +450,7 @@ internal sealed class TrayApp : ApplicationContext
     {
         if (disposing)
         {
+            updates.Dispose();
             captureDelay.Dispose();
             hotkeys.Dispose();
             tray.Visible = false;
