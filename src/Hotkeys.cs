@@ -9,28 +9,33 @@ internal sealed class HotkeyWindow : NativeWindow, IDisposable
 {
     public const Keys DefaultArea = Keys.Control | Keys.Shift | Keys.F9;
     public const Keys DefaultFull = Keys.Control | Keys.Shift | Keys.F10;
+    public const Keys DefaultRepeat = Keys.Control | Keys.Shift | Keys.F11;
     private const int HotkeyMessage = 0x0312;
     private readonly Dictionary<Keys, int> registrations = new Dictionary<Keys, int>();
     private readonly Action<Keys> pressed;
 
     public Keys Area { get; private set; }
     public Keys Full { get; private set; }
+    public Keys Repeat { get; private set; }
     public bool AreaRegistered { get { return registrations.ContainsKey(Area); } }
     public bool FullRegistered { get { return registrations.ContainsKey(Full); } }
+    public bool RepeatRegistered { get { return registrations.ContainsKey(Repeat); } }
 
-    public HotkeyWindow(Keys area, Keys full, Action<Keys> pressed)
+    public HotkeyWindow(Keys area, Keys full, Keys repeat, Action<Keys> pressed)
     {
         Area = area;
         Full = full;
+        Repeat = repeat;
         this.pressed = pressed;
         CreateHandle(new CreateParams { Caption = "EasyScreenHotkeys", Parent = new IntPtr(-3) });
         Register(area);
         Register(full);
+        Register(repeat);
     }
 
-    public bool TryApply(Keys area, Keys full, Action save, out Keys unavailable)
+    public bool TryApply(Keys area, Keys full, Keys repeat, Action save, out Keys unavailable)
     {
-        var requested = new[] { area, full };
+        var requested = new[] { area, full, repeat };
         var added = new List<Keys>();
         bool committed = false;
         unavailable = Keys.None;
@@ -66,6 +71,7 @@ internal sealed class HotkeyWindow : NativeWindow, IDisposable
             Unregister(key);
         Area = area;
         Full = full;
+        Repeat = repeat;
         return true;
     }
 
@@ -85,6 +91,26 @@ internal sealed class HotkeyWindow : NativeWindow, IDisposable
             key == Keys.PageUp || key == Keys.PageDown;
     }
 
+    public static void ReadShortcuts(string[] lines, out Keys area, out Keys full, out Keys repeat)
+    {
+        area = DefaultArea;
+        full = DefaultFull;
+        int first, second, third;
+        if (lines.Length >= 2 && int.TryParse(lines[0], out first) && int.TryParse(lines[1], out second) &&
+            first != second && IsValid((Keys)first) && IsValid((Keys)second))
+        {
+            area = (Keys)first;
+            full = (Keys)second;
+        }
+
+        Keys[] occupied = { area, full };
+        repeat = lines.Length >= 3 && int.TryParse(lines[2], out third) &&
+            (Keys)third != area && (Keys)third != full && IsValid((Keys)third)
+            ? (Keys)third
+            : new[] { DefaultRepeat, Keys.Control | Keys.Shift | Keys.F8, Keys.Control | Keys.Shift | Keys.F7 }
+                .First(key => !occupied.Contains(key));
+    }
+
     public static string Describe(Keys shortcut)
     {
         var parts = new List<string>();
@@ -102,8 +128,8 @@ internal sealed class HotkeyWindow : NativeWindow, IDisposable
 
     private bool Register(Keys shortcut)
     {
-        // At most two current and two pending bindings coexist during a change.
-        int id = Enumerable.Range(1, 4).First(candidate => !registrations.ContainsValue(candidate));
+        // Up to three current and three pending bindings coexist during a change.
+        int id = Enumerable.Range(1, 6).First(candidate => !registrations.ContainsValue(candidate));
         uint modifiers = 0x4000;
         if ((shortcut & Keys.Control) != 0) modifiers |= 0x0002;
         if ((shortcut & Keys.Shift) != 0) modifiers |= 0x0004;
@@ -158,9 +184,10 @@ internal sealed class HotkeySettings : Form
 {
     private readonly ShortcutField area;
     private readonly ShortcutField full;
+    private readonly ShortcutField repeat;
     private readonly Label error;
 
-    public HotkeySettings(Keys areaShortcut, Keys fullShortcut, Func<Keys, Keys, string> apply)
+    public HotkeySettings(Keys areaShortcut, Keys fullShortcut, Keys repeatShortcut, Func<Keys, Keys, Keys, string> apply)
     {
         Text = Brand.Name + " — горячие клавиши";
         Font = SystemFonts.MessageBoxFont;
@@ -170,15 +197,15 @@ internal sealed class HotkeySettings : Form
         MaximizeBox = false;
         MinimizeBox = false;
         TopMost = true;
-        ClientSize = new Size(480, 208);
+        ClientSize = new Size(480, 238);
 
         var layout = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill, Padding = new Padding(16), ColumnCount = 2, RowCount = 5
+            Dock = DockStyle.Fill, Padding = new Padding(16), ColumnCount = 2, RowCount = 6
         };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 55));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 45));
-        foreach (int height in new[] { 40, 30, 30, 34, 40 })
+        foreach (int height in new[] { 40, 30, 30, 30, 34, 40 })
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
         Controls.Add(layout);
 
@@ -192,7 +219,8 @@ internal sealed class HotkeySettings : Form
         error = new Label { Dock = DockStyle.Fill, ForeColor = Color.Firebrick };
         area = AddField(layout, "Выделить область", areaShortcut, 1);
         full = AddField(layout, "Снять весь экран", fullShortcut, 2);
-        layout.Controls.Add(error, 0, 3);
+        repeat = AddField(layout, "Повторить область", repeatShortcut, 3);
+        layout.Controls.Add(error, 0, 4);
         layout.SetColumnSpan(error, 2);
 
         var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft };
@@ -200,7 +228,7 @@ internal sealed class HotkeySettings : Form
         var save = new Button { Text = "Сохранить", AutoSize = true };
         save.Click += delegate
         {
-            error.Text = apply(area.Shortcut, full.Shortcut) ?? "";
+            error.Text = apply(area.Shortcut, full.Shortcut, repeat.Shortcut) ?? "";
             if (error.Text.Length == 0)
                 DialogResult = DialogResult.OK;
         };
@@ -209,12 +237,25 @@ internal sealed class HotkeySettings : Form
         {
             area.SetShortcut(HotkeyWindow.DefaultArea);
             full.SetShortcut(HotkeyWindow.DefaultFull);
+            repeat.SetShortcut(HotkeyWindow.DefaultRepeat);
         };
         buttons.Controls.AddRange(new Control[] { save, cancel, reset });
-        layout.Controls.Add(buttons, 0, 4);
+        layout.Controls.Add(buttons, 0, 5);
         layout.SetColumnSpan(buttons, 2);
         CancelButton = cancel;
         AcceptButton = save;
+        EventHandler validate = delegate
+        {
+            bool duplicate = area.Shortcut == full.Shortcut || area.Shortcut == repeat.Shortcut ||
+                full.Shortcut == repeat.Shortcut;
+            save.Enabled = !duplicate;
+            error.Text = duplicate ? "Для каждого действия нужно отдельное сочетание клавиш." : "";
+        };
+        area.ShortcutChanged += validate;
+        full.ShortcutChanged += validate;
+        repeat.ShortcutChanged += validate;
+        validate(this, EventArgs.Empty);
+        Prefs.Apply(this);
     }
 
     public void RecordRegisteredShortcut(Keys shortcut)
@@ -223,6 +264,8 @@ internal sealed class HotkeySettings : Form
             area.SetShortcut(shortcut);
         else if (full.Focused)
             full.SetShortcut(shortcut);
+        else if (repeat.Focused)
+            repeat.SetShortcut(shortcut);
     }
 
     private ShortcutField AddField(TableLayoutPanel layout, string label, Keys shortcut, int row)

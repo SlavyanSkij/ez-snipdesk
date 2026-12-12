@@ -2,6 +2,7 @@
 using System.IO;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -25,6 +26,7 @@ internal static class GitHubReleases
 {
     private const string ReleasePath = "/SlavyanSkij/ez-snipdesk/releases/";
     private static readonly Uri latest = new Uri("https://github.com" + ReleasePath + "latest");
+    internal static Uri LatestPage { get { return latest; } }
     private static readonly HttpClient client = CreateClient();
 
     public static async Task<UpdateRelease> GetLatestAsync(CancellationToken cancellation)
@@ -102,7 +104,9 @@ internal sealed class UpdateNotifications : IDisposable
     private readonly Action<UpdateRelease> notify;
     private readonly System.Windows.Forms.Timer timer;
     private Version lastNotified;
+    private bool notificationNeedsSave;
     private UpdateRelease pending;
+    private FileStream notificationFile;
     private CancellationTokenSource request;
     private bool checking;
     private bool disposed;
@@ -136,6 +140,7 @@ internal sealed class UpdateNotifications : IDisposable
             else
             {
                 pending = null;
+                CancelUnshownNotification();
                 if (request != null)
                     request.Cancel();
             }
@@ -160,6 +165,11 @@ internal sealed class UpdateNotifications : IDisposable
         bool canceled = false;
         try
         {
+            if (!SaveShownNotification())
+                return;
+
+            // Retry an offer that Windows neither showed nor closed on the previous check.
+            CloseNotificationFile();
             if (pending == null)
             {
                 using (var cancellation = new CancellationTokenSource())
@@ -191,18 +201,85 @@ internal sealed class UpdateNotifications : IDisposable
 
             if (pending != null && canNotify())
             {
-                UpdateRelease release = pending;
-                pending = null;
-                lastNotified = release.Version;
-                TrySave(delegate { WriteSetting(lastNotifiedPath, lastNotified.ToString(4)); });
-                notify(release);
+                if (TrySave(OpenNotificationFile))
+                    notify(pending);
             }
         }
         finally
         {
             checking = false;
-            Schedule(canceled ? StartupDelay : pending == null ? PollInterval : BusyDelay);
+            Schedule(canceled ? StartupDelay : NextDelay());
         }
+    }
+
+    public void ConfirmNotificationShown()
+    {
+        if (notificationFile == null)
+            return;
+
+        lastNotified = pending.Version;
+        pending = null;
+        notificationNeedsSave = true;
+        SaveShownNotification();
+        Schedule(NextDelay());
+    }
+
+    public void CancelUnshownNotification()
+    {
+        if (notificationFile == null)
+            return;
+
+        CloseNotificationFile();
+        Schedule(NextDelay());
+    }
+
+    private int NextDelay()
+    {
+        return notificationNeedsSave || (pending != null && notificationFile == null)
+            ? BusyDelay : PollInterval;
+    }
+
+    private void OpenNotificationFile()
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(lastNotifiedPath));
+        // Keep the writable handle until Windows confirms the show. Opening it does
+        // not change a previously saved version.
+        notificationFile = new FileStream(lastNotifiedPath, FileMode.OpenOrCreate,
+            FileAccess.Write, FileShare.Read, 1);
+    }
+
+    private bool SaveShownNotification()
+    {
+        if (!notificationNeedsSave)
+            return true;
+
+        try
+        {
+            notificationNeedsSave = !TrySave(delegate
+            {
+                if (notificationFile == null)
+                    OpenNotificationFile();
+
+                byte[] version = Encoding.ASCII.GetBytes(lastNotified.ToString(4));
+                notificationFile.Write(version, 0, version.Length);
+                notificationFile.SetLength(version.Length);
+                notificationFile.Flush(true);
+            });
+        }
+        finally
+        {
+            CloseNotificationFile();
+        }
+        return !notificationNeedsSave;
+    }
+
+    private void CloseNotificationFile()
+    {
+        if (notificationFile == null)
+            return;
+
+        notificationFile.Dispose();
+        notificationFile = null;
     }
 
     private void Schedule(int delay)
@@ -258,6 +335,8 @@ internal sealed class UpdateNotifications : IDisposable
     {
         disposed = true;
         timer.Dispose();
+        SaveShownNotification();
+        CloseNotificationFile();
         if (request != null)
             request.Cancel();
     }

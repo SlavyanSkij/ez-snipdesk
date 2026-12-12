@@ -1,22 +1,21 @@
 ﻿using System;
 using System.Globalization;
 using System.ComponentModel;
-using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
-using System.Threading;
 using System.Windows.Forms;
 
+[assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 [assembly: AssemblyTitle(Brand.Name)]
 [assembly: AssemblyProduct(Brand.Name)]
 [assembly: AssemblyDescription(Brand.Name)]
-[assembly: AssemblyVersion("0.10.0.0")]
-[assembly: AssemblyFileVersion("0.10.0.0")]
-[assembly: AssemblyInformationalVersion("0.10")]
+[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyInformationalVersion("1.0")]
 
 internal static class Brand
 {
@@ -26,27 +25,87 @@ internal static class Brand
 internal static class Program
 {
     [STAThread]
-    private static void Main()
+    private static void Main(string[] arguments)
     {
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
-        bool firstInstance;
-        using (var instance = new Mutex(true, @"Local\ScreenClip.3BDC12", out firstInstance))
+        string executable = typeof(Program).Assembly.Location;
+        bool confirming = arguments.Length > 0 && arguments[0] == "--update-start";
+        try
         {
-            if (!firstInstance)
+            if (UpdateInstallation.IsWorkerPath(executable))
             {
-                MessageBox.Show(Brand.Name + " уже запущен. Значок находится рядом с часами.",
-                    Brand.Name, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                UpdateInstallation.RunWorker(executable, arguments);
                 return;
             }
 
-            using (var app = new TrayApp())
-                Application.Run(app);
+            var installation = UpdateInstallation.ForExecutable(executable);
+            if (confirming && (arguments.Length != 3 || installation == null))
+                return;
+            using (var instance = new UpdateInstallation.Guard(UpdateInstallation.AppMutex))
+            {
+                if (!instance.Acquired)
+                {
+                    if (!confirming)
+                        MessageBox.Show(Brand.Name + " уже запущен. Значок находится рядом с часами.",
+                            Brand.Name, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+                }
+
+                Action confirm = null;
+                if (confirming)
+                    confirm = installation.ConfirmStartup(arguments[1], arguments[2]);
+                else if (installation != null && installation.RecoverOnStartup())
+                    return;
+
+                using (var app = new TrayApp(installation))
+                {
+                    if (arguments.Length == 1 && arguments[0] == "--update-refused")
+                        app.ShowIssue("Установка не удалась. Запущена предыдущая версия.");
+                    if (arguments.Length == 1 && arguments[0] == "--update-restored")
+                        app.ShowIssue("Прерванное обновление отменено. Запущена предыдущая версия.");
+                    RunTray(app, confirm);
+                }
+            }
         }
+        catch (Exception error)
+        {
+            if (!UpdateInstallation.IsOperationError(error))
+                throw;
+            if (!confirming)
+                MessageBox.Show("Не удалось запустить EZ SnipDesk. Проверь доступ к папке программы " +
+                    "и повтори запуск. После сбоя обновления резервная копия находится рядом с EXE.\n\n" +
+                    error.Message, Brand.Name, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    private static void RunTray(TrayApp app, Action confirm)
+    {
+        if (confirm == null)
+        {
+            Application.Run(app);
+            return;
+        }
+
+        EventHandler onIdle = null;
+        onIdle = delegate
+        {
+            Application.Idle -= onIdle;
+            try { confirm(); }
+            catch (Exception error)
+            {
+                if (!UpdateInstallation.IsOperationError(error))
+                    throw;
+                app.ExitThread();
+            }
+        };
+        Application.Idle += onIdle;
+        try { Application.Run(app); }
+        finally { Application.Idle -= onIdle; }
     }
 }
 
-internal sealed class TrayApp : ApplicationContext
+internal sealed partial class TrayApp : ApplicationContext
 {
     private readonly HotkeyWindow hotkeys;
     private readonly NotifyIcon tray;
@@ -55,9 +114,12 @@ internal sealed class TrayApp : ApplicationContext
     private readonly ToolStripMenuItem editorSetting;
     private readonly ToolStripMenuItem updateSetting;
     private readonly UpdateNotifications updates;
-    private Uri offeredUpdatePage;
+    private readonly UpdateInstallation installation;
+    private UpdateDialog updateDialog;
+    private bool offeredUpdate;
     private readonly ToolStripMenuItem areaItem;
     private readonly ToolStripMenuItem fullItem;
+    private readonly ToolStripMenuItem repeatItem;
     private HotkeySettings hotkeySettings;
     private readonly Icon icon;
     private readonly System.Windows.Forms.Timer captureDelay;
@@ -68,28 +130,25 @@ internal sealed class TrayApp : ApplicationContext
     private string selectedDisplay;
     private bool capturing;
     private bool captureRegion;
+    private bool repeatRegion;
+    private RecentArea recentArea;
 
-    public TrayApp()
+    public TrayApp(UpdateInstallation installation)
     {
+        this.installation = installation;
+        Prefs.Load(settingsDirectory);
         string settingsError = null;
         string settingPath = Path.Combine(settingsDirectory, "display.txt");
         Keys areaShortcut = HotkeyWindow.DefaultArea;
         Keys fullShortcut = HotkeyWindow.DefaultFull;
+        Keys repeatShortcut = HotkeyWindow.DefaultRepeat;
         try
         {
-            string path = Path.Combine(settingsDirectory, "hotkeys.txt");
+            string path = Path.Combine(settingsDirectory, "hotkeys-v2.txt");
+            if (!File.Exists(path))
+                path = Path.Combine(settingsDirectory, "hotkeys.txt");
             if (File.Exists(path))
-            {
-                string[] lines = File.ReadAllLines(path);
-                int area, full;
-                if (lines.Length == 2 && int.TryParse(lines[0], out area) &&
-                    int.TryParse(lines[1], out full) && area != full &&
-                    HotkeyWindow.IsValid((Keys)area) && HotkeyWindow.IsValid((Keys)full))
-                {
-                    areaShortcut = (Keys)area;
-                    fullShortcut = (Keys)full;
-                }
-            }
+                HotkeyWindow.ReadShortcuts(File.ReadAllLines(path), out areaShortcut, out fullShortcut, out repeatShortcut);
         }
         catch (IOException)
         {
@@ -118,14 +177,16 @@ internal sealed class TrayApp : ApplicationContext
         captureDelay.Tick += delegate
         {
             captureDelay.Stop();
-            Capture(captureRegion);
+            Capture(captureRegion, repeatRegion);
         };
 
-        hotkeys = new HotkeyWindow(areaShortcut, fullShortcut, HandleHotkey);
+        hotkeys = new HotkeyWindow(areaShortcut, fullShortcut, repeatShortcut, HandleHotkey);
         menu = new ContextMenuStrip();
-        menu.Opening += delegate { RefreshScreens(); };
+        menu.Opening += delegate { RefreshScreens(); RefreshHistory(); };
+        activeShortcut = new ActiveShortcut(delegate { Capture(false, false, true); });
         areaItem = new ToolStripMenuItem("Выделить область", null, delegate { QueueCapture(true); });
         fullItem = new ToolStripMenuItem("Снять весь экран", null, delegate { QueueCapture(false); });
+        repeatItem = new ToolStripMenuItem("Повторить область", null, delegate { QueueCapture(true, true); }) { Enabled = false };
         UpdateShortcutLabels();
 
         screenChoice = new ToolStripMenuItem("Экран для полного кадра");
@@ -138,9 +199,8 @@ internal sealed class TrayApp : ApplicationContext
         updateSetting.Click += delegate { ToggleUpdateNotifications(); };
         menu.Items.AddRange(new ToolStripItem[]
         {
-            areaItem, fullItem, screenChoice, new ToolStripSeparator(), editorSetting,
-            new ToolStripMenuItem("Горячие клавиши…", null, delegate { OpenHotkeySettings(); }),
-            updateSetting,
+            areaItem, fullItem, repeatItem, historyMenu, new ToolStripSeparator(),
+            new ToolStripMenuItem("Настройки…", null, delegate { OpenSettings(); }),
             new ToolStripMenuItem("Выход", null, delegate { ExitThread(); })
         });
 
@@ -159,19 +219,22 @@ internal sealed class TrayApp : ApplicationContext
         };
 
         updates = new UpdateNotifications(settingsDirectory, typeof(TrayApp).Assembly.GetName().Version,
-            GitHubReleases.GetLatestAsync, () => !capturing && hotkeySettings == null && !menu.Visible, ShowUpdateNotification);
+            GitHubReleases.GetLatestAsync, () => !capturing && preferences == null && hotkeySettings == null && updateDialog == null && !menu.Visible, ShowUpdateNotification);
         updateSetting.Checked = updates.Enabled;
-        tray.BalloonTipClicked += delegate { OpenUpdatePage(); };
+        tray.BalloonTipShown += delegate { updates.ConfirmNotificationShown(); };
+        tray.BalloonTipClosed += delegate { updates.CancelUnshownNotification(); };
+        tray.BalloonTipClicked += delegate { OpenNotifiedUpdate(); };
 
-        if (!hotkeys.AreaRegistered || !hotkeys.FullRegistered)
+        if (!hotkeys.AreaRegistered || !hotkeys.FullRegistered || !hotkeys.RepeatRegistered)
         {
             string unavailable = string.Join(" и ", new[]
             {
                 hotkeys.AreaRegistered ? null : HotkeyWindow.Describe(hotkeys.Area),
-                hotkeys.FullRegistered ? null : HotkeyWindow.Describe(hotkeys.Full)
+                hotkeys.FullRegistered ? null : HotkeyWindow.Describe(hotkeys.Full),
+                hotkeys.RepeatRegistered ? null : HotkeyWindow.Describe(hotkeys.Repeat)
             }.Where(label => label != null));
             ShowIssue("Не удалось назначить " + unavailable +
-                ". Выбери другие сочетания в меню «Горячие клавиши».");
+                ". Выбери другие сочетания в настройках.");
         }
         else if (settingsError != null)
             ShowIssue(settingsError);
@@ -205,19 +268,20 @@ internal sealed class TrayApp : ApplicationContext
     {
         areaItem.ShortcutKeyDisplayString = hotkeys.AreaRegistered ? HotkeyWindow.Describe(hotkeys.Area) : "";
         fullItem.ShortcutKeyDisplayString = hotkeys.FullRegistered ? HotkeyWindow.Describe(hotkeys.Full) : "";
+        repeatItem.ShortcutKeyDisplayString = hotkeys.RepeatRegistered ? HotkeyWindow.Describe(hotkeys.Repeat) : "";
     }
 
     private void HandleHotkey(Keys shortcut)
     {
         if (hotkeySettings != null)
             hotkeySettings.RecordRegisteredShortcut(shortcut);
-        else
-            Capture(shortcut == hotkeys.Area);
+        else if (updateDialog == null)
+            Capture(shortcut != hotkeys.Full, shortcut == hotkeys.Repeat, false);
     }
 
     private void OpenHotkeySettings()
     {
-        if (capturing)
+        if (capturing || updateDialog != null)
             return;
 
         if (hotkeySettings != null)
@@ -227,7 +291,7 @@ internal sealed class TrayApp : ApplicationContext
         }
 
         captureDelay.Stop();
-        using (var dialog = new HotkeySettings(hotkeys.Area, hotkeys.Full, ApplyHotkeys) { Icon = icon })
+        using (var dialog = new HotkeySettings(hotkeys.Area, hotkeys.Full, hotkeys.Repeat, ApplyHotkeys) { Icon = icon })
         {
             hotkeySettings = dialog;
             try
@@ -241,17 +305,17 @@ internal sealed class TrayApp : ApplicationContext
         }
     }
 
-    private string ApplyHotkeys(Keys area, Keys full)
+    private string ApplyHotkeys(Keys area, Keys full, Keys repeat)
     {
-        if (!HotkeyWindow.IsValid(area) || !HotkeyWindow.IsValid(full))
+        if (!HotkeyWindow.IsValid(area) || !HotkeyWindow.IsValid(full) || !HotkeyWindow.IsValid(repeat))
             return "Выбери допустимые сочетания клавиш.";
-        if (area == full)
-            return "Для области и полного экрана нужны разные сочетания.";
+        if (area == full || area == repeat || full == repeat)
+            return "Для каждого действия нужно отдельное сочетание клавиш.";
 
         try
         {
             Keys unavailable;
-            if (!hotkeys.TryApply(area, full, delegate { SaveHotkeys(area, full); }, out unavailable))
+            if (!hotkeys.TryApply(area, full, repeat, delegate { SaveHotkeys(area, full, repeat); }, out unavailable))
                 return HotkeyWindow.Describe(unavailable) + " занято или зарезервировано Windows.";
         }
         catch (IOException)
@@ -267,15 +331,16 @@ internal sealed class TrayApp : ApplicationContext
         return null;
     }
 
-    private void SaveHotkeys(Keys area, Keys full)
+    private void SaveHotkeys(Keys area, Keys full, Keys repeat)
     {
         Directory.CreateDirectory(settingsDirectory);
-        string destination = Path.Combine(settingsDirectory, "hotkeys.txt");
-        string temporary = Path.Combine(settingsDirectory, "hotkeys.tmp");
+        string destination = Path.Combine(settingsDirectory, "hotkeys-v2.txt");
+        string temporary = Path.Combine(settingsDirectory, "hotkeys-v2.tmp");
         File.WriteAllLines(temporary, new[]
         {
             ((int)area).ToString(CultureInfo.InvariantCulture),
-            ((int)full).ToString(CultureInfo.InvariantCulture)
+            ((int)full).ToString(CultureInfo.InvariantCulture),
+            ((int)repeat).ToString(CultureInfo.InvariantCulture)
         });
         if (File.Exists(destination))
             File.Replace(temporary, destination, null);
@@ -332,26 +397,50 @@ internal sealed class TrayApp : ApplicationContext
         screenChoice.DropDownItems.Add(item);
     }
 
-    private void QueueCapture(bool region)
+    private void QueueCapture(bool region, bool repeat = false)
     {
-        if (capturing || hotkeySettings != null)
+        if (capturing || hotkeySettings != null || updateDialog != null)
             return;
 
         captureRegion = region;
+        repeatRegion = repeat;
         captureDelay.Stop();
         captureDelay.Start();
     }
 
-    private void Capture(bool region)
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmFlush();
+
+    private void Capture(bool region, bool repeat = false, bool active = false)
     {
-        if (capturing)
+        if (capturing || updateDialog != null || hotkeySettings != null)
             return;
 
         captureDelay.Stop();
         capturing = true;
         try
         {
+            if (menu.Visible || notice != null)
+            {
+                menu.Close();
+                DismissNotice();
+                DwmFlush();
+            }
+            Prefs.RefreshTheme();
             Screen[] screens = Screen.AllScreens;
+            if (active)
+            {
+                Rectangle bounds = Rectangle.Intersect(WindowTarget.ActiveBounds(), SystemInformation.VirtualScreen);
+                if (bounds.Width <= 0 || bounds.Height <= 0) { ShowIssue("Выбери окно для снимка."); return; }
+                using (var window = CaptureFrame.Grab(screens.Select(s => s.Bounds).ToArray(), bounds))
+                    CopyImage(window.Image);
+                return;
+            }
+            if (repeat)
+            {
+                CaptureRecentArea(screens);
+                return;
+            }
             if (!region && !string.IsNullOrEmpty(selectedDisplay))
             {
                 Screen target = screens.FirstOrDefault(screen => screen.DeviceName == selectedDisplay)
@@ -370,17 +459,29 @@ internal sealed class TrayApp : ApplicationContext
 
                 using (var overlay = new SelectionOverlay(frame, Screen.FromPoint(Cursor.Position).Bounds, editorSetting.Checked))
                 {
-                    if (overlay.ShowDialog() != DialogResult.OK)
+                    DialogResult completed = overlay.ShowDialog();
+                    if (completed != DialogResult.OK && completed != DialogResult.Yes)
                         return;
 
-                    using (Bitmap crop = overlay.CreateResult())
-                        CopyImage(crop);
+                    if (completed == DialogResult.OK)
+                    {
+                        using (Bitmap crop = overlay.CreateResult())
+                            CopyImage(crop);
+                    }
+                    Rectangle bounds = overlay.Selection;
+                    bounds.Offset(frame.Bounds.Location);
+                    recentArea = new RecentArea(bounds, screens);
+                    repeatItem.Enabled = true;
                 }
             }
         }
         catch (ExternalException)
         {
             ShowIssue("Не удалось сделать снимок или записать его в буфер. Попробуй ещё раз.");
+        }
+        catch (OutOfMemoryException)
+        {
+            ShowIssue("Не хватает памяти. Выбери меньшую область или один монитор.");
         }
         catch (ArgumentException)
         {
@@ -392,17 +493,39 @@ internal sealed class TrayApp : ApplicationContext
         }
     }
 
-    private static void CopyImage(Bitmap image)
+    private void CaptureRecentArea(Screen[] screens)
     {
-        using (var png = new MemoryStream())
+        if (recentArea == null)
         {
-            image.Save(png, ImageFormat.Png);
-            png.Position = 0;
-            var data = new DataObject();
-            data.SetData(DataFormats.Bitmap, true, image);
-            data.SetData("PNG", false, png);
-            Clipboard.SetDataObject(data, true, 10, 50);
+            ShowIssue("Сначала выдели область для снимка.");
+            return;
         }
+
+        if (recentArea.Matches(screens))
+        {
+            using (CaptureFrame frame = CaptureFrame.Grab(screens.Select(screen => screen.Bounds).ToArray(), recentArea.Bounds))
+            {
+                if (recentArea.Matches(Screen.AllScreens))
+                {
+                    CopyImage(frame.Image);
+                    return;
+                }
+            }
+        }
+
+        recentArea = null;
+        repeatItem.Enabled = false;
+        ShowIssue("Расположение или размер мониторов изменились. Выдели область заново.");
+    }
+
+    internal static DataObject CreateImageData(Bitmap image, MemoryStream png)
+    {
+        image.Save(png, ImageFormat.Png);
+        png.Position = 0;
+        var data = new DataObject();
+        data.SetData(DataFormats.Bitmap, true, image);
+        data.SetData("PNG", false, png);
+        return data;
     }
 
     private void ToggleUpdateNotifications()
@@ -411,38 +534,53 @@ internal sealed class TrayApp : ApplicationContext
         bool saved = updates.SetEnabled(enabled);
         updateSetting.Checked = updates.Enabled;
         if (!enabled)
-            offeredUpdatePage = null;
+            offeredUpdate = false;
         if (!saved)
             ShowIssue("Настройка уведомлений действует до закрытия программы. Сохранить её не удалось.");
     }
 
     private void ShowUpdateNotification(UpdateRelease release)
     {
-        offeredUpdatePage = release.Page;
+        offeredUpdate = true;
         tray.ShowBalloonTip(7000, Brand.Name + " " + release.Name,
-            "Вышла новая версия. Нажми, чтобы открыть страницу обновления на GitHub.", ToolTipIcon.Info);
+            "Вышла новая версия. Нажми, чтобы проверить обновление.", ToolTipIcon.Info);
     }
 
-    private void OpenUpdatePage()
+    private void OpenNotifiedUpdate()
     {
-        Uri page = offeredUpdatePage;
-        offeredUpdatePage = null;
-        if (page == null)
+        if (!offeredUpdate)
             return;
-
-        try
-        {
-            Process.Start(new ProcessStartInfo(page.AbsoluteUri) { UseShellExecute = true });
-        }
-        catch (Win32Exception)
-        {
-            ShowIssue("Не удалось открыть страницу обновления на GitHub.");
-        }
+        offeredUpdate = false;
+        updates.ConfirmNotificationShown();
+        OpenUpdateDialog();
     }
 
-    private void ShowIssue(string message)
+    private void OpenUpdateDialog()
     {
-        offeredUpdatePage = null;
+        if (capturing || hotkeySettings != null)
+            return;
+        if (updateDialog != null)
+        {
+            updateDialog.Activate();
+            return;
+        }
+
+        captureDelay.Stop();
+        DialogResult result;
+        using (var dialog = new UpdateDialog(installation, icon))
+        {
+            updateDialog = dialog;
+            try { result = dialog.ShowDialog(); }
+            finally { updateDialog = null; }
+        }
+        if (result == DialogResult.OK)
+            ExitThread();
+    }
+
+    internal void ShowIssue(string message)
+    {
+        updates.CancelUnshownNotification();
+        offeredUpdate = false;
         tray.ShowBalloonTip(5000, Brand.Name, message, ToolTipIcon.Warning);
     }
 
@@ -450,7 +588,13 @@ internal sealed class TrayApp : ApplicationContext
     {
         if (disposing)
         {
+            saving.GetAwaiter().GetResult();
             updates.Dispose();
+            DismissNotice();
+            activeShortcut.Dispose();
+            editorSetting.Dispose();
+            updateSetting.Dispose();
+            screenChoice.Dispose();
             captureDelay.Dispose();
             hotkeys.Dispose();
             tray.Visible = false;

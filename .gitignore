@@ -1,3 +1,12 @@
 /bin/
 /obj/
+EZ SnipDesk.exe
 *.user
+*.tmp
+
+# Local SnipDesk settings and notification state
+hotkeys.txt
+display.txt
+region-editor.enabled
+updates.disabled
+updates-notified.txt
