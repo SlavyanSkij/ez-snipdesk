@@ -481,6 +481,7 @@ internal sealed partial class SelectionOverlay : Form
         {
             activeGrip = FrameGrip.None;
             ChangeSelection(dragStart);
+            PositionToolbar(anchor);
         }
         if (!Capture && dragging)
         {
@@ -881,8 +882,12 @@ internal sealed partial class SelectionOverlay : Form
 
     private void AdjustFrame(Point location)
     {
-        ChangeSelection(SelectionGeometry.Adjust(dragStart, SelectionLimit, activeGrip,
-            new Point(location.X - anchor.X, location.Y - anchor.Y)));
+        Rectangle next = SelectionGeometry.Adjust(dragStart, SelectionLimit, activeGrip,
+            new Point(location.X - anchor.X, location.Y - anchor.Y));
+        if (next == selection)
+            return;
+        ChangeSelection(next);
+        PositionToolbar(location);
     }
 
     private void UpdateFrameCursor(Point point)

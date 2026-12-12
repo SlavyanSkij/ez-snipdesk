@@ -33,6 +33,31 @@ internal static class InlineTextTests
     static void Run()
     {
         Application.EnableVisualStyles();
+        using (var frame = CaptureFrame.FromImage(new Bitmap(800, 480)))
+        using (var form = new SelectionOverlay(frame, Screen.PrimaryScreen.Bounds, true))
+        {
+            IntPtr handle = form.Handle;
+            Point start = frame.OriginalArea.Location + new Size(10, 10);
+            Mouse(form, "Down", start);
+            Mouse(form, "Up", start + new Size(650, 180));
+            var toolbar = form.Controls.OfType<SelectionToolbar>().Single();
+            Point origin = toolbar.Location;
+            Point grab = start + new Size(80, 80);
+            Mouse(form, "Down", grab);
+            for (int i = 1; i <= 20; i++)
+            {
+                Size delta = new Size(i * 2, i);
+                Mouse(form, "Move", grab + delta);
+                Check(toolbar.Top == origin.Y + i, "Toolbar follows frame before mouse up");
+            }
+            Point last = toolbar.Location;
+            Mouse(form, "Up", grab + new Size(40, 20));
+            Check(toolbar.Location == last, "No toolbar jump on release");
+            Mouse(form, "Down", grab);
+            Mouse(form, "Move", grab + new Size(0, 15));
+            form.Capture = false;
+            Check(toolbar.Location == last, "Restore toolbar on capture loss");
+        }
         var sample = new Bitmap(640,320);
         using (var g = Graphics.FromImage(sample)) { g.Clear(Color.Teal); g.FillRectangle(Brushes.DarkSlateGray,100,0,50,320); }
         using (var frame = CaptureFrame.FromImage(sample))
