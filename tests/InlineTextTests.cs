@@ -58,6 +58,47 @@ internal static class InlineTextTests
             form.Capture = false;
             Check(toolbar.Location == last, "Restore toolbar on capture loss");
         }
+        var area = new Rectangle(0,0,800,480);
+        using (var frame = (CaptureFrame)Activator.CreateInstance(typeof(CaptureFrame), Flags, null,
+            new object[] { area, new Bitmap(800,480) }, null))
+        using (var form = new SelectionOverlay(frame, area, true))
+        {
+            IntPtr handle = form.Handle;
+            Action<Keys> key = k => typeof(SelectionOverlay).GetMethod("ProcessCmdKey", Flags)
+                .Invoke(form,new object[] { new Message(), Keys.Control | k });
+            var a = new Point(40,40);
+            Mouse(form,"Down",a); Mouse(form,"Up",new Point(420,260));
+            var model = (SelectionEditor)typeof(SelectionOverlay).GetField("editor", Flags).GetValue(form);
+            model.SetText(new Rectangle(60,80,200,40),"Пример",Color.Red,false,24);
+            model.Tool = AnnotationTool.Cover;
+            model.Begin(new Point(120,140)); model.Finish(new Point(190,180));
+            Mouse(form,"Down",Point.Empty); Mouse(form,"Up",Point.Empty);
+            key(Keys.Z);
+            Check(form.Selection.Location == a && model.TextAt(new Point(70,90)) == "Пример","Restore frame with text");
+            using (var result=form.CreateResult()) Check(result.GetPixel(95,110).ToArgb()==Color.Black.ToArgb(),"Restore cover");
+            key(Keys.Y); Check(form.Selection.IsEmpty,"Redo outside click");
+            Mouse(form,"Down",new Point(15,15)); Mouse(form,"Up",new Point(500,350));
+            key(Keys.Z); key(Keys.Z); key(Keys.Y); key(Keys.Y);
+            Check(form.Selection.Left==15,"Redo mark then reselect");
+            key(Keys.Z);
+            model.SetText(new Rectangle(65,150,200,40),"Новая",Color.Blue,false);
+            key(Keys.Y);
+            Check(form.Selection.Location==a,"Discard replaced redo branch");
+        }
+        Rectangle monitor = Screen.FromPoint(Cursor.Position).Bounds;
+        var placement = ScrollProgress.Place(monitor, new [] {monitor, new Rectangle(-900,-500,900,1200)},new Size(430,54));
+        Check(!monitor.IntersectsWith(new Rectangle(placement,new Size(430,54))), "Progress outside capture");
+        using (var frame = CaptureFrame.FromImage(new Bitmap(450,monitor.Height+1700)))
+        using (var form = new SelectionOverlay(frame,monitor,true))
+        {
+            IntPtr handle = form.Handle;
+            form.EditWholeImage();
+            typeof(SelectionOverlay).GetMethod("OnMouseWheel",Flags).Invoke(form,
+                new object[]{new MouseEventArgs(MouseButtons.None,0,20,20,-120)});
+            Check(form.Top == monitor.Top-240 && form.Selection.Height == monitor.Height+1700,"Scroll tall editor");
+            Check(monitor.Contains(form.Controls.OfType<SelectionToolbar>().Single().RectangleToScreen(
+                form.Controls.OfType<SelectionToolbar>().Single().ClientRectangle)), "Tall toolbar accessible");
+        }
         var sample = new Bitmap(640,320);
         using (var g = Graphics.FromImage(sample)) { g.Clear(Color.Teal); g.FillRectangle(Brushes.DarkSlateGray,100,0,50,320); }
         using (var frame = CaptureFrame.FromImage(sample))

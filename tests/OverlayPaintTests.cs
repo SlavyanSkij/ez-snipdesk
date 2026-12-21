@@ -14,7 +14,7 @@ internal static class OverlayPaintTests
     static void Main()
     {
         TestCaptureOptions();
-        Rectangle bounds = new Rectangle(0, 0, 1920, 1080);
+        Rectangle bounds = new Rectangle(0, 0, 3640, 1080);
         Bitmap source = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format24bppRgb);
         using (Graphics g = Graphics.FromImage(source))
             g.Clear(Color.White);
@@ -51,8 +51,20 @@ internal static class OverlayPaintTests
                 }
             }
 
+            // Small changes at the far side of the desktop.
+            for (int x = 3500; x > 3350; x--)
+            {
+                Rectangle clip = Rectangle.FromLTRB(x % 2 == 0 ? 2400 : x - 2, 374, x + 1 + x % 9, 700);
+                selection.SetValue(overlay, new Rectangle(500, 400, x - 500, 300));
+                g.FillRectangle(Brushes.Black, clip);
+                using (var args = new PaintEventArgs(g, clip))
+                    paint.Invoke(overlay, new object[] { args });
+                if (target.GetPixel(clip.Right - 1, 500).ToArgb() != dimmed.GetPixel(clip.Right - 1, 500).ToArgb())
+                    throw new Exception("Stale shaded column at " + x);
+            }
+
             selection.SetValue(overlay, new Rectangle(32, 32, 1800, 1000));
-            using (var args = new PaintEventArgs(g, bounds))
+            using (var args = new PaintEventArgs(g, new Rectangle(0, 0, 1920, 1080)))
             {
                 var parameters = new object[] { args };
                 double[] samples = new double[7];

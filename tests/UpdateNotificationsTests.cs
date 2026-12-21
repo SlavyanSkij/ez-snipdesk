@@ -11,6 +11,14 @@ internal static class UpdateNotificationsTests
     [STAThread]
     private static void Main(string[] args)
     {
+        var prefix = "https://github.com/SlavyanSkij/ez-snipdesk/releases/tag/v";
+        var old = GitHubReleases.FromLocation(new Uri(prefix+"1.0")).Version;
+        var current = GitHubReleases.FromLocation(new Uri(prefix+"1.1")).Version;
+        Assert(current > old && current == new Version(1,1,0,0), "1.0 to 1.1 update");
+        Assert(GitHubReleases.FromLocation(new Uri(prefix+"1.1.0")).Version == current, "Same version");
+        Assert(GitHubReleases.FromLocation(new Uri(prefix+"1.10")).Version >
+            GitHubReleases.FromLocation(new Uri(prefix+"1.9")).Version, "Numeric comparison");
+        Assert(GitHubReleases.FromLocation(new Uri(prefix+"1.1-beta")) == null, "Reject prerelease");
         string directory = args[0];
         string marker = Path.Combine(directory, "updates-notified.txt");
         int offered = 0;

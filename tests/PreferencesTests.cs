@@ -10,6 +10,10 @@ internal static class PreferencesTests
     public static void Main()
     {
         Application.EnableVisualStyles();
+        if (!SettingsForm.StartupDisabled(new byte[] { 3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0 }) ||
+            SettingsForm.StartupDisabled(new byte[] { 2, 0, 0, 0 }) ||
+            SettingsForm.StartupDisabled(null) || SettingsForm.StartupDisabled(new byte[] { 3 }))
+            throw new Exception("Windows startup approval");
         string path = Path.Combine(Path.GetTempPath(), "snipdesk-prefs-" + Guid.NewGuid());
         Prefs.Load(path);
         if (Prefs.History || Prefs.AutoSave || Prefs.Duration != 4) throw new Exception("Unsafe defaults");

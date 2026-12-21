@@ -30,8 +30,21 @@ public static class SnipDeskLocalRestart
         }
         return 0;
     }
-    public static bool Quit(uint process)
+    [DllImport("user32.dll")]
+    static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
+    public static bool Quit(uint process, bool legacy)
     {
+        if (!legacy)
+        {
+            IntPtr next = IntPtr.Zero;
+            while ((next = FindWindowEx(new IntPtr(-3), next, null, "EasyScreenHotkeys")) != IntPtr.Zero)
+            {
+                uint pid;
+                GetWindowThreadProcessId(next, out pid);
+                if (pid == process) return PostMessage(next, 0x8051, IntPtr.Zero, IntPtr.Zero);
+            }
+            return false;
+        }
         uint thread = ThreadFor(process);
         return thread != 0 && PostThreadMessage(thread, 0x0012, IntPtr.Zero, IntPtr.Zero);
     }
@@ -54,10 +67,21 @@ $running = @(Get-Process -Name 'EZ SnipDesk' -ErrorAction SilentlyContinue)
 if ($running.Count -gt 1 -or ($running.Count -and $running[0].Path -ne $target)) {
     throw 'Another SnipDesk copy is active. No program was closed.'
 }
+if (!$running.Count -and (Test-Path -LiteralPath $target)) {
+    # An isolated build session may not enumerate the desktop tray process.
+    # File.Replace alone can succeed even while the old image remains mapped.
+    try {
+        $probe = [IO.File]::Open($target, 'Open', 'ReadWrite', 'None')
+        $probe.Dispose()
+    } catch {
+        throw 'Working EXE is in use or inaccessible. Exit SnipDesk from its tray before updating.'
+    }
+}
 if ($running.Count) {
     $old = $running[0]
     if ($old.MainWindowHandle -ne 0) { throw 'Close open SnipDesk windows before replacing the EXE.' }
-    if (![SnipDeskLocalRestart]::Quit($old.Id) -or !$old.WaitForExit(15000)) {
+    $legacy = [Reflection.AssemblyName]::GetAssemblyName($target).Version -lt [version]'1.1.0.0'
+    if (![SnipDeskLocalRestart]::Quit($old.Id, $legacy) -or !$old.WaitForExit(15000)) {
         throw 'SnipDesk did not exit normally. Working copy unchanged.'
     }
 }
@@ -66,6 +90,7 @@ try {
     if (Test-Path -LiteralPath $target) { [IO.File]::Replace($candidate, $target, $backup) }
     else { [IO.File]::Move($candidate, $target) }
     if ((Get-FileHash -LiteralPath $target).Hash -ne $hash) { throw 'Working EXE hash mismatch.' }
+    if (Test-Path -LiteralPath $backup) { Write-Output "Backup: $backup" }
     $new = Start-SnipDeskWorkingCopy
     Write-Output ("Running PID {0} / SHA256 {1}" -f $new.Id, $hash)
 } catch {

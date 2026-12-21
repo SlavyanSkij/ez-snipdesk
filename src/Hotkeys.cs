@@ -10,6 +10,7 @@ internal sealed class HotkeyWindow : NativeWindow, IDisposable
     public const Keys DefaultArea = Keys.Control | Keys.Shift | Keys.F9;
     public const Keys DefaultFull = Keys.Control | Keys.Shift | Keys.F10;
     public const Keys DefaultRepeat = Keys.Control | Keys.Shift | Keys.F11;
+    internal Action LocalStop;
     private const int HotkeyMessage = 0x0312;
     private readonly Dictionary<Keys, int> registrations = new Dictionary<Keys, int>();
     private readonly Action<Keys> pressed;
@@ -149,6 +150,11 @@ internal sealed class HotkeyWindow : NativeWindow, IDisposable
 
     protected override void WndProc(ref Message message)
     {
+        if (message.Msg == 0x8051 && LocalStop != null)
+        {
+            LocalStop();
+            return;
+        }
         if (message.Msg == HotkeyMessage)
         {
             int id = message.WParam.ToInt32();

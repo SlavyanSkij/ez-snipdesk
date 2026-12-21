@@ -14,9 +14,15 @@ internal static class Prefs
     {
         [DataMember] public bool Animations = true;
         [DataMember] public bool Sound, Magnifier, IncludeCursor, AutoSave, History;
+        [DataMember] public bool PersistHistory;
+        [DataMember] public int HistoryMiB = 128, HistoryDays;
         [DataMember] public bool Hints = true, Notify = true, Preview = true;
         [DataMember] public int TextTransparency = 70;
-        [OnDeserializing] private void Defaults(StreamingContext context) { TextTransparency = 70; }
+        [OnDeserializing] private void Defaults(StreamingContext context)
+        {
+            TextTransparency = 70;
+            HistoryMiB = 128;
+        }
         [DataMember] public int Duration = 4, Limit = 10;
         [DataMember] public string Format = "PNG", Pattern = "Snip_{date}_{time}", Theme = "Системная";
         [DataMember] public string Folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "EZ SnipDesk");
@@ -89,7 +95,12 @@ internal static class Prefs
                     value.TextTransparency >= 0 && value.TextTransparency <= 100 &&
                     Array.IndexOf(new[] { "PNG", "JPG", "WebP" }, value.Format) >= 0 &&
                     !string.IsNullOrWhiteSpace(value.Folder) && !string.IsNullOrWhiteSpace(value.Pattern))
+                {
+                    if (value.HistoryMiB < 16 || value.HistoryMiB > 512) value.HistoryMiB = 128;
+                    if (value.HistoryDays < 0 || value.HistoryDays > 365) value.HistoryDays = 0;
+                    if (!value.History) value.PersistHistory = false;
                     Current = value;
+                }
             }
         }
         catch (IOException) { }

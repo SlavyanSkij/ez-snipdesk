@@ -5,6 +5,7 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
@@ -25,7 +26,7 @@ public sealed class CaptureFrame : IDisposable
         using (owned)
         {
             Rectangle screen = Screen.FromPoint(Cursor.Position).Bounds;
-            Rectangle desktop = SystemInformation.VirtualScreen;
+            Rectangle desktop = owned.Height > screen.Height ? screen : SystemInformation.VirtualScreen;
             desktop.Width = Math.Max(desktop.Width, owned.Width);
             desktop.Height = Math.Max(desktop.Height, owned.Height);
             Point center = new Point(screen.Left - desktop.Left + screen.Width / 2,
@@ -59,12 +60,17 @@ public sealed class CaptureFrame : IDisposable
 
     public static CaptureFrame Grab(Rectangle[] displays, Rectangle bounds)
     {
+        return Grab(displays, bounds, Prefs.IncludeCursor);
+    }
+
+    internal static CaptureFrame Grab(Rectangle[] displays, Rectangle bounds, bool cursor)
+    {
         var image = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format24bppRgb);
         try
         {
             using (Graphics graphics = Graphics.FromImage(image))
             {
-                graphics.Clear(Color.Black);
+                if (!displays.Any(d => d.Contains(bounds))) graphics.Clear(Color.Black);
                 IntPtr desktop = GetDC(IntPtr.Zero);
                 if (desktop == IntPtr.Zero)
                     throw new Win32Exception();
@@ -85,7 +91,7 @@ public sealed class CaptureFrame : IDisposable
                                 sourceCopyWithLayeredWindows))
                                 throw new Win32Exception();
                         }
-                        if (Prefs.IncludeCursor)
+                        if (cursor)
                             DrawCursor(destination, bounds);
                     }
                     finally
@@ -162,9 +168,16 @@ public sealed class CaptureFrame : IDisposable
         return Image.Clone(selection, Image.PixelFormat);
     }
 
+    internal Bitmap TakeImage()
+    {
+        Bitmap result = Image;
+        Image = null;
+        return result;
+    }
+
     public void Dispose()
     {
-        Image.Dispose();
+        if (Image != null) Image.Dispose();
     }
 }
 
@@ -179,7 +192,9 @@ internal sealed partial class SelectionOverlay : Form
     private const string WindowHint = "Щёлкни по окну   •   Пробел — область   •   Esc — отмена";
     private readonly Bitmap dimmedImage;
     private readonly Rectangle hintBounds;
-    private readonly Rectangle[] windowTargets;
+    private readonly global::WindowTarget.Target[] windowTargets;
+    internal global::WindowTarget.Target ChosenWindow { get; private set; }
+    internal bool IsolateWindow;
     private Point anchor;
     private Rectangle selection;
     private Rectangle pendingSelectionPaint;
@@ -201,7 +216,7 @@ internal sealed partial class SelectionOverlay : Form
     {
         this.frame = frame;
         this.editAfterSelection = editAfterSelection;
-        windowTargets = frame.OriginalArea.IsEmpty ? global::WindowTarget.Snapshot() : new Rectangle[0];
+        windowTargets = frame.OriginalArea.IsEmpty ? global::WindowTarget.Candidates() : new global::WindowTarget.Target[0];
         areaHint = "Выдели область мышью   •   Пробел — окно   •   Esc — отмена";
         dimmedImage = new Bitmap(frame.Image.Width, frame.Image.Height, PixelFormat.Format32bppPArgb);
         using (Graphics graphics = Graphics.FromImage(dimmedImage))
@@ -225,6 +240,7 @@ internal sealed partial class SelectionOverlay : Form
         AutoScaleMode = AutoScaleMode.None;
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.Manual;
+        if (!frame.OriginalArea.IsEmpty) MaximumSize = frame.Bounds.Size;
         Bounds = frame.Bounds;
         ShowInTaskbar = false;
         TopMost = true;
@@ -242,12 +258,28 @@ internal sealed partial class SelectionOverlay : Form
             UpdatePointer(PointToClient(Cursor.Position));
     }
 
-    internal void EditWholeImage()
+    internal EditSource CaptureLayers() { return editor == null || !Prefs.History ? null : editor.Snapshot(); }
+
+    internal void EditWholeImage(byte[] layers = null)
     {
         if (frame.OriginalArea.IsEmpty)
             throw new InvalidOperationException("Для редактора требуется готовый снимок.");
         ChangeSelection(frame.OriginalArea);
         StartEditor(selection.Location);
+        editor.Restore(layers);
+    }
+
+    protected override void OnMouseWheel(MouseEventArgs e)
+    {
+        if (frame.OriginalArea.IsEmpty || editor == null || editor.Drawing || sizingText ||
+            inlineText != null || activeGrip != FrameGrip.None) { base.OnMouseWheel(e); return; }
+        Rectangle screen = Screen.FromPoint(frame.Bounds.Location).Bounds;
+        if (frame.Bounds.Height <= screen.Height) return;
+        int y = Math.Max(screen.Bottom - Height, Math.Min(screen.Top, Top + e.Delta * 2));
+        if (Top == y) return;
+        Top = y;
+        PositionToolbar(PointToClient(Cursor.Position));
+        Invalidate();
     }
 
     protected override void OnPaintBackground(PaintEventArgs e)
@@ -281,14 +313,14 @@ internal sealed partial class SelectionOverlay : Form
             if (visibleInterior.Width > 0 && visibleInterior.Height > 0)
             {
                 if (editor == null)
-                    graphics.DrawImage(frame.Image, visibleInterior, visibleInterior, GraphicsUnit.Pixel);
+                    CopyPixels(graphics, frame.Image, visibleInterior);
                 else
                     editor.Paint(graphics, visibleInterior);
             }
         }
 
         else
-            graphics.DrawImage(dimmedImage, dirty, dirty, GraphicsUnit.Pixel);
+            CopyPixels(graphics, dimmedImage, dirty);
 
         graphics.CompositingMode = CompositingMode.SourceOver;
         if (editor == null && !dragging && hintBounds.IntersectsWith(dirty))
@@ -324,6 +356,8 @@ internal sealed partial class SelectionOverlay : Form
     {
         if (disposing)
         {
+            ClearFrames(previousFrames);
+            ClearFrames(nextFrames);
             if (inputFont != null) inputFont.Dispose();
             if (editor != null)
                 editor.Dispose();
@@ -378,6 +412,11 @@ internal sealed partial class SelectionOverlay : Form
         if (windowMode)
         {
             UpdateWindowTarget(e.Location);
+            if (IsolateWindow && !selection.IsEmpty && ChosenWindow != null)
+            {
+                DialogResult = DialogResult.Retry;
+                return;
+            }
             FinishSelection(e.Location);
             return;
         }
@@ -434,7 +473,7 @@ internal sealed partial class SelectionOverlay : Form
             else if (editor.Drawing)
             {
                 Invalidate(editor.Finish(e.Location));
-                undoButton.Enabled = editor.CanUndo;
+                undoButton.Enabled = editor.CanUndo || previousFrames.Count > 0;
                 Capture = false;
             }
             return;
@@ -524,13 +563,20 @@ internal sealed partial class SelectionOverlay : Form
             return true;
         }
 
+        if (editor == null && !dragging && (keys == (Keys.Control | Keys.Z) || keys == (Keys.Control | Keys.Y)))
+        {
+            if (keys == (Keys.Control | Keys.Z)) UndoAnnotation();
+            else RedoAnnotation();
+            return true;
+        }
+
         if (editor != null)
         {
             if (!editor.Drawing && activeGrip == FrameGrip.None)
             {
                 if (keys == (Keys.Control | Keys.Y))
                 {
-                    Invalidate(editor.Redo());
+                    RedoAnnotation();
                     return true;
                 }
                 if (keys == Keys.Delete && editor.HasSelection)
@@ -591,10 +637,15 @@ internal sealed partial class SelectionOverlay : Form
     private void StartEditor(Point release)
     {
         reselecting = false;
-        editor = new SelectionEditor(frame, selection);
+        if (editor == null)
+        {
+            ClearFrames(nextFrames);
+            editor = new SelectionEditor(frame, selection);
+        }
+        editor.Committed = delegate { ClearFrames(nextFrames); };
         bar = new SelectionToolbar(DeviceDpi);
         var move = bar.AddIcon(EditorIcon.Move, "move", "Переместить рамку", "Перетащи рамку или объект. Стрелки сдвигают рамку на 1 пиксель");
-        move.Checked = true;
+        move.Checked = moveTool;
         var pen = bar.AddIcon(EditorIcon.Pen, "pen", "Карандаш");
         var arrow = bar.AddIcon(EditorIcon.Arrow, "arrow", "Стрелка");
         var rectangle = bar.AddIcon(EditorIcon.Rectangle, "rectangle", "Прямоугольник");
@@ -617,7 +668,12 @@ internal sealed partial class SelectionOverlay : Form
                 using (var dialog = new ColorDialog { Color = color.ForeColor, FullOpen = true })
                     if (dialog.ShowDialog(this) == DialogResult.OK)
                     {
-                        if (text.Checked)
+                        if (editor.HasSelection && inlineText == null)
+                        {
+                            editor.Restyle(dialog.Color, null);
+                            Invalidate(selection);
+                        }
+                        else if (text.Checked)
                         {
                             textInk = dialog.Color;
                             if (inlineText != null) SetInputColor();
@@ -633,12 +689,17 @@ internal sealed partial class SelectionOverlay : Form
         width.DropDownOpening += delegate
         {
             while (width.DropDownItems.Count > 0) width.DropDownItems[0].Dispose();
-            bool caption = text.Checked;
+            bool caption = editor.HasSelection ? editor.SelectedText : text.Checked;
             foreach (int pixels in caption ? new[] { 10, 12, 14, 16, 18, 20, 22, 24, 28, 32, 36, 48, 64, 72, 96 } : new[] { 1, 2, 3, 5, 8, 12 })
             {
                 width.DropDownItems.Add(pixels + " px", null, delegate
                 {
-                    if (caption)
+                    if (editor.HasSelection && inlineText == null)
+                    {
+                        editor.Restyle(null, pixels);
+                        Invalidate(selection);
+                    }
+                    else if (caption)
                     {
                         textPixels = pixels;
                         if (inlineText != null) { FitInput(); inlineText.Focus(); }
@@ -664,6 +725,7 @@ internal sealed partial class SelectionOverlay : Form
         {
             var button = tools[index];
             var tool = (AnnotationTool)Enum.Parse(typeof(AnnotationTool), button.Name, true);
+            button.Checked = !moveTool && editor.Tool == tool;
             button.Click += delegate
             {
                 EndText(true);
@@ -681,14 +743,14 @@ internal sealed partial class SelectionOverlay : Form
         undoButton.Enabled = false;
         undoButton.Click += delegate { EndText(true); UndoAnnotation(); };
         var redo = bar.AddIcon(EditorIcon.Redo, "redo", "Вернуть действие", "Вернуть действие (Ctrl+Y)");
-        redo.Click += delegate { EndText(true); if (!editor.Drawing) Invalidate(editor.Redo()); };
+        redo.Click += delegate { EndText(true); if (!editor.Drawing) RedoAnnotation(); };
         Action refresh = delegate
         {
-            undoButton.Enabled = editor.CanUndo;
-            redo.Enabled = editor.CanRedo;
+            undoButton.Enabled = editor.CanUndo || previousFrames.Count > 0;
+            redo.Enabled = editor.CanRedo || nextFrames.Count > 0;
             bool caption = !moveTool && editor.Tool == AnnotationTool.Text;
-            width.Text = (caption ? textPixels : editor.Thickness) + " px";
-            color.ForeColor = caption ? textInk : editor.ColorValue;
+            width.Text = (editor.HasSelection ? editor.SelectedWidth : caption ? textPixels : editor.Thickness) + " px";
+            color.ForeColor = editor.HasSelection ? Color.FromArgb(255,editor.SelectedColor) : caption ? textInk : editor.ColorValue;
             PositionToolbar(release);
         };
         editor.Changed += refresh;
@@ -708,14 +770,45 @@ internal sealed partial class SelectionOverlay : Form
         UpdateFrameCursor(release);
     }
 
+    private sealed class SavedFrame
+    {
+        public SelectionEditor Model;
+        public Rectangle Bounds;
+        public bool Move;
+        public Color Ink;
+        public int Pixels;
+    }
+    private readonly List<SavedFrame> previousFrames = new List<SavedFrame>();
+    private readonly List<SavedFrame> nextFrames = new List<SavedFrame>();
+
+    private static void ClearFrames(List<SavedFrame> states)
+    {
+        foreach (SavedFrame state in states) if (state.Model != null) state.Model.Dispose();
+        states.Clear();
+    }
+
     private void ResetEditedSelection()
     {
+        ClearFrames(nextFrames);
+        editor.ForgetRedo();
+        StoreFrame(previousFrames);
+    }
+
+    private void StoreFrame(List<SavedFrame> stack)
+    {
+        stack.Add(new SavedFrame { Model = editor, Bounds = selection, Move = moveTool, Ink = textInk, Pixels = textPixels });
+        if (stack.Count > 8)
+        {
+            if (stack[0].Model != null) stack[0].Model.Dispose();
+            stack.RemoveAt(0);
+        }
+        if (editor == null) { ChangeSelection(Rectangle.Empty); return; }
         ChangeSelection(Rectangle.Empty);
         QueueSelectionPaint(bar.Bounds);
         bar.Dispose();
         bar = null;
         undoButton = null;
-        editor.Dispose();
+        editor.Suspend();
         editor = null;
         windowMode = false;
         moveTool = true;
@@ -728,7 +821,7 @@ internal sealed partial class SelectionOverlay : Form
         Point onSelection = new Point(Math.Max(selection.Left, Math.Min(near.X, selection.Right - 1)),
             Math.Max(selection.Top, Math.Min(near.Y, selection.Bottom - 1)));
         Rectangle screen = Screen.FromPoint(PointToScreen(onSelection)).Bounds;
-        screen.Offset(-frame.Bounds.X, -frame.Bounds.Y);
+        screen.Offset(-Left, -Top);
         screen = Rectangle.Intersect(screen, ClientRectangle);
         Size size = bar.GetPreferredSize(Size.Empty);
         bar.Size = new Size(Math.Min(size.Width, screen.Width), size.Height);
@@ -740,13 +833,38 @@ internal sealed partial class SelectionOverlay : Form
         bar.Location = new Point(x, y);
     }
 
+    private void RestoreFrame(List<SavedFrame> from, List<SavedFrame> to)
+    {
+        if (from.Count == 0) return;
+        StoreFrame(to);
+        SavedFrame state = from[from.Count - 1];
+        from.RemoveAt(from.Count - 1);
+        editor = state.Model;
+        windowMode = false;
+        loupe = Rectangle.Empty;
+        if (editor != null)
+        {
+            textInk = state.Ink;
+            textPixels = state.Pixels;
+            moveTool = state.Move;
+            ChangeSelection(state.Bounds);
+            editor.Resume();
+            StartEditor(selection.Location);
+        }
+        Invalidate();
+    }
+
     private void UndoAnnotation()
     {
-        if (!editor.CanUndo || editor.Drawing)
-            return;
+        if (activeGrip != FrameGrip.None || editor != null && editor.Drawing) return;
+        if (editor != null && editor.CanUndo) Invalidate(editor.Undo());
+        else RestoreFrame(previousFrames, nextFrames);
+    }
 
-        Invalidate(editor.Undo());
-        undoButton.Enabled = editor.CanUndo;
+    private void RedoAnnotation()
+    {
+        if (editor != null && editor.CanRedo) Invalidate(editor.Redo());
+        else RestoreFrame(nextFrames, previousFrames);
     }
 
     private void AcceptEditedSelection()
@@ -756,7 +874,7 @@ internal sealed partial class SelectionOverlay : Form
             DialogResult = DialogResult.OK;
     }
 
-    private void SavePng()
+    private async void SavePng()
     {
         EndText(true);
         if (editor.Drawing || activeGrip != FrameGrip.None)
@@ -766,13 +884,14 @@ internal sealed partial class SelectionOverlay : Form
         try
         {
             using (Bitmap result = CreateResult())
-                if (!ScreenshotPng.Prompt(result, this)) return;
+                if (!await ScreenshotPng.PromptAsync(result, this) || IsDisposed) return;
             DialogResult = DialogResult.Yes;
         }
         catch (Exception error)
         {
-            if (!(error is IOException || error is UnauthorizedAccessException || error is ExternalException))
-                throw;
+            if (IsDisposed) return;
+            if (!(error is IOException || error is UnauthorizedAccessException || error is ExternalException ||
+                error is OutOfMemoryException || error is ArgumentException)) throw;
             MessageBox.Show(this, "Не удалось сохранить снимок. Выбери другое имя или папку.",
                 Brand.Name, MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
@@ -858,7 +977,7 @@ internal sealed partial class SelectionOverlay : Form
 
         const int width = 122, height = 22;
         Rectangle monitor = Screen.FromPoint(PointToScreen(area.Location)).Bounds;
-        monitor.Offset(-frame.Bounds.X, -frame.Bounds.Y);
+        monitor.Offset(-Left,-Top);
         int x = Math.Max(monitor.Left, Math.Min(area.Left, monitor.Right - width));
         int y = area.Top - height - 4;
         if (y < monitor.Top)
@@ -869,7 +988,8 @@ internal sealed partial class SelectionOverlay : Form
     private void UpdateWindowTarget(Point location)
     {
         Point screenPoint = PointToScreen(location);
-        Rectangle target = windowTargets.FirstOrDefault(bounds => bounds.Contains(screenPoint));
+        ChosenWindow = windowTargets.FirstOrDefault(item => item.Bounds.Contains(screenPoint));
+        Rectangle target = ChosenWindow == null ? Rectangle.Empty : ChosenWindow.Bounds;
         target.Offset(-frame.Bounds.X, -frame.Bounds.Y);
         target = Rectangle.Intersect(ClientRectangle, target);
         ChangeSelection(target.Width > 1 && target.Height > 1 ? target : Rectangle.Empty);
@@ -961,7 +1081,17 @@ internal sealed partial class SelectionOverlay : Form
             return;
 
         Rectangle strip = Rectangle.FromLTRB(left, top, right, bottom);
-        graphics.DrawImage(dimmedImage, strip, strip, GraphicsUnit.Pixel);
+        CopyPixels(graphics, dimmedImage, strip);
+    }
+
+    private static void CopyPixels(Graphics graphics, Bitmap image, Rectangle area)
+    {
+        // GDI+ can lose narrow source strips at large desktop coordinates.
+        // Keep the image origin fixed and clip only the destination.
+        GraphicsState state = graphics.Save();
+        graphics.SetClip(area, CombineMode.Intersect);
+        graphics.DrawImageUnscaled(image, Point.Empty);
+        graphics.Restore(state);
     }
 
     private void PaintOutline(Graphics graphics, Rectangle dirty, Rectangle interior)

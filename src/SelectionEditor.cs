@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.IO;
 using System.Drawing.Drawing2D;
 
 internal enum AnnotationTool
@@ -20,6 +21,18 @@ internal sealed class SelectionEditor : IDisposable
     private readonly List<Mark> marks = new List<Mark>();
     private readonly Stack<Change> undo = new Stack<Change>();
     private readonly Stack<Change> redo = new Stack<Change>();
+    internal Action Committed;
+    internal void Suspend()
+    {
+        CancelStroke();
+        Changed = null;
+        Committed = null;
+        canvas.Dispose();
+        canvas = null;
+    }
+
+    internal void Resume() { canvas = Compose(area, null); }
+    internal void ForgetRedo() { redo.Clear(); }
     private int selected = -1;
     private Point grab;
     private Mark original;
@@ -240,8 +253,15 @@ internal sealed class SelectionEditor : IDisposable
     private void Commit(int index, Mark after)
     {
         var change = new Change { Index = index, Before = index < marks.Count ? marks[index] : null, After = after };
+        if (undo.Count >= 128)
+        {
+            Change[] recent = undo.ToArray();
+            undo.Clear();
+            for (int i = 126; i >= 0; i--) undo.Push(recent[i]);
+        }
         undo.Push(change);
         redo.Clear();
+        if (Committed != null) Committed();
         Apply(change, false);
     }
 
@@ -288,14 +308,12 @@ internal sealed class SelectionEditor : IDisposable
     {
         Rectangle visibleCanvas = Rectangle.Intersect(visibleInterior, area);
         if (visibleCanvas != visibleInterior)
-            graphics.DrawImage(frame.Image, visibleInterior, visibleInterior, GraphicsUnit.Pixel);
+            PaintSlice(graphics, frame.Image, Point.Empty, visibleInterior);
         if (visibleCanvas.Width <= 0 || visibleCanvas.Height <= 0)
             return;
 
         visibleInterior = visibleCanvas;
-        Rectangle source = new Rectangle(visibleInterior.X - area.X, visibleInterior.Y - area.Y,
-            visibleInterior.Width, visibleInterior.Height);
-        graphics.DrawImage(dragBackground ?? canvas, visibleInterior, source, GraphicsUnit.Pixel);
+        PaintSlice(graphics, dragBackground ?? canvas, area.Location, visibleInterior);
         if (pending == null && selected < 0)
             return;
 
@@ -333,6 +351,14 @@ internal sealed class SelectionEditor : IDisposable
         graphics.Restore(state);
     }
 
+    private static void PaintSlice(Graphics graphics, Bitmap image, Point origin, Rectangle clip)
+    {
+        GraphicsState saved = graphics.Save();
+        graphics.SetClip(clip, CombineMode.Intersect);
+        graphics.DrawImageUnscaled(image, origin);
+        graphics.Restore(saved);
+    }
+
     public Bitmap CreateResult()
     {
         return (Bitmap)canvas.Clone();
@@ -344,7 +370,10 @@ internal sealed class SelectionEditor : IDisposable
             return;
 
         ClearSelection();
+        redo.Clear();
+        if (Committed != null) Committed();
         Rebuild(next);
+        Notify();
     }
 
     private void Render(Bitmap target, Rectangle bounds, Mark mark)
@@ -403,13 +432,59 @@ internal sealed class SelectionEditor : IDisposable
     public void Dispose()
     {
         CancelStroke();
-        canvas.Dispose();
+        if (canvas != null) canvas.Dispose();
+    }
+
+    internal bool SelectedText { get { return selected >= 0 && marks[selected].Text != null; } }
+    internal Color SelectedColor { get { return marks[selected].Ink; } }
+    internal int SelectedWidth { get { return marks[selected].StyleWidth; } }
+
+    internal void Restyle(Color? ink, int? pixels)
+    {
+        if (selected < 0 || Drawing) return;
+        Mark item = marks[selected];
+        if (item.IsCover) return;
+        Commit(selected, item.Restyle(ink ?? item.Ink, pixels ?? item.StyleWidth));
+    }
+
+    internal EditSource Snapshot()
+    {
+        if (marks.Count == 0) return null;
+        using (var stream = new MemoryStream())
+        using (var writer = new BinaryWriter(stream))
+        {
+            writer.Write(1);
+            writer.Write(marks.Count);
+            bool cover = false;
+            foreach (Mark item in marks)
+            {
+                cover |= item.IsCover;
+                item.Shift(markOrigin.X-area.X,markOrigin.Y-area.Y).Write(writer);
+            }
+            return new EditSource { Image = frame.Crop(area), Marks = stream.ToArray(), HasCover = cover };
+        }
+    }
+
+    internal void Restore(byte[] bytes)
+    {
+        if (bytes == null) return;
+        using (var stream = new MemoryStream(bytes, false))
+        using (var reader = new BinaryReader(stream))
+        {
+            if (reader.ReadInt32() != 1) throw new InvalidDataException();
+            int count = reader.ReadInt32();
+            if (count < 0 || count > 100000) throw new InvalidDataException();
+            for (int i = 0; i < count; i++) marks.Add(new Mark(reader));
+            if (stream.Position != stream.Length) throw new InvalidDataException();
+        }
+        Rebuild(area);
+        Notify();
     }
 
     private sealed class Mark
     {
-        public readonly Color Ink;
-        public readonly int Width, Number;
+        public Color Ink;
+        public int Width, Number;
         public readonly string Text;
         private readonly float fittedSize;
         public int FontPixels { get { return (int)fittedSize; } }
@@ -452,6 +527,47 @@ internal sealed class SelectionEditor : IDisposable
             extent = box;
             using (Font font = FitText(value, box.Size, pixels))
                 fittedSize = font.Size;
+        }
+
+        public bool IsCover { get { return tool == AnnotationTool.Cover; } }
+        public int StyleWidth { get { return Text != null ? Math.Max(1, FontPixels) : tool == AnnotationTool.Marker ? Width/4 : Width; } }
+
+        public Mark Restyle(Color ink, int pixels)
+        {
+            if (Text != null) return new Mark(extent, Text, ink, pixels);
+            Mark copy = (Mark)MemberwiseClone();
+            copy.Ink = tool == AnnotationTool.Marker ? Color.FromArgb(95,ink) : Color.FromArgb(255,ink);
+            copy.Width = tool == AnnotationTool.Marker ? pixels*4 : pixels;
+            if (Number != 0) copy.extent.Inflate(pixels - Width,pixels - Width);
+            return copy;
+        }
+
+        public void Write(BinaryWriter writer)
+        {
+            writer.Write((int)tool); writer.Write(Ink.ToArgb()); writer.Write(Width); writer.Write(Number);
+            writer.Write(Text ?? ""); writer.Write(fittedSize);
+            writer.Write(start.X); writer.Write(start.Y); writer.Write(end.X); writer.Write(end.Y);
+            writer.Write(extent.X); writer.Write(extent.Y); writer.Write(extent.Width); writer.Write(extent.Height);
+            writer.Write(points.Count);
+            foreach (Point point in points) { writer.Write(point.X); writer.Write(point.Y); }
+        }
+
+        public Mark(BinaryReader reader)
+        {
+            tool = (AnnotationTool)reader.ReadInt32();
+            Ink = Color.FromArgb(reader.ReadInt32()); Width = reader.ReadInt32(); Number = reader.ReadInt32();
+            string value = reader.ReadString(); Text = value.Length == 0 ? null : value;
+            fittedSize = reader.ReadSingle();
+            start = new Point(reader.ReadInt32(),reader.ReadInt32());
+            end = new Point(reader.ReadInt32(),reader.ReadInt32());
+            extent = new Rectangle(reader.ReadInt32(),reader.ReadInt32(),reader.ReadInt32(),reader.ReadInt32());
+            int count = reader.ReadInt32();
+            if (!Enum.IsDefined(typeof(AnnotationTool),tool) || Width < 0 || Width > 128 ||
+                !(fittedSize >= 0 && fittedSize <= 1024) || value.Length > 4096 ||
+                count < 0 || count > 1000000 || Freehand && count == 0 ||
+                extent.Width < 1 || extent.Height < 1 || extent.Width > 100000 || extent.Height > 100000)
+                throw new InvalidDataException();
+            for (int i = 0; i < count; i++) points.Add(new Point(reader.ReadInt32(),reader.ReadInt32()));
         }
 
         private Font TextFont()

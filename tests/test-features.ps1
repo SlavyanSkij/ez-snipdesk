@@ -5,7 +5,7 @@ $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $dir = (New-Item -ItemType Directory -Path (Join-Path $env:TEMP ('snipdesk-ui-' + [guid]::NewGuid()))).FullName
 Write-Output $dir
 $sources = (Get-ChildItem (Join-Path $root 'src') -Filter '*.cs').FullName
-foreach ($test in 'ShotTests','PreferencesTests','EditorTests','TextModelTests','InlineTextTests','CaptionPaintTests','OverlayPaintTests','ScrollingTests','TrayTests','UpdateNotificationsTests') {
+foreach ($test in 'ShotTests','DeliveryTests','HistoryFormTests','HistoryStoreTests','PreferencesTests','EditorTests','TextModelTests','InlineTextTests','CaptionPaintTests','OverlayPaintTests','ScrollingTests','ScrollJoinerTests','WindowCaptureTests','GraphicsCaptureTests','TrayTests','UpdateNotificationsTests') {
     $runner = Join-Path $dir ($test + '.exe')
     & $compiler /nologo /optimize+ "/main:$test" /reference:System.Net.Http.dll /reference:System.Runtime.Serialization.dll "/out:$runner" @sources (Join-Path $PSScriptRoot ($test + '.cs'))
     if ($LASTEXITCODE -ne 0) { throw "Compilation failed for $test" }

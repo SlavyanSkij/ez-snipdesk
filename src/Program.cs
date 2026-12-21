@@ -13,9 +13,9 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle(Brand.Name)]
 [assembly: AssemblyProduct(Brand.Name)]
 [assembly: AssemblyDescription(Brand.Name)]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
-[assembly: AssemblyInformationalVersion("1.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyInformationalVersion("1.1")]
 
 internal static class Brand
 {
@@ -181,8 +181,14 @@ internal sealed partial class TrayApp : ApplicationContext
         };
 
         hotkeys = new HotkeyWindow(areaShortcut, fullShortcut, repeatShortcut, HandleHotkey);
+        hotkeys.LocalStop = delegate
+        {
+            if (!capturing && preferences == null && updateDialog == null && hotkeySettings == null &&
+                preparing == 0 && queued == 0 && !retry.Active && pendingShots.Count == 0)
+                ExitThread();
+        };
         menu = new ContextMenuStrip();
-        menu.Opening += delegate { RefreshScreens(); RefreshHistory(); };
+        menu.Opening += delegate { RefreshScreens(); RefreshHistory(); RefreshRecovery(); };
         activeShortcut = new ActiveShortcut(delegate { Capture(false, false, true); });
         areaItem = new ToolStripMenuItem("Выделить область", null, delegate { QueueCapture(true); });
         fullItem = new ToolStripMenuItem("Снять весь экран", null, delegate { QueueCapture(false); });
@@ -199,9 +205,9 @@ internal sealed partial class TrayApp : ApplicationContext
         updateSetting.Click += delegate { ToggleUpdateNotifications(); };
         menu.Items.AddRange(new ToolStripItem[]
         {
-            areaItem, fullItem, repeatItem, historyMenu, new ToolStripSeparator(),
+            areaItem, fullItem, repeatItem, LongCaptureMenu(), historyMenu, recovery, new ToolStripSeparator(),
             new ToolStripMenuItem("Настройки…", null, delegate { OpenSettings(); }),
-            new ToolStripMenuItem("Выход", null, delegate { ExitThread(); })
+            new ToolStripMenuItem("Выход", null, delegate { if (AllowExit()) ExitThread(); })
         });
 
         icon = Icon.ExtractAssociatedIcon(typeof(TrayApp).Assembly.Location) ?? (Icon)SystemIcons.Application.Clone();
@@ -220,6 +226,7 @@ internal sealed partial class TrayApp : ApplicationContext
 
         updates = new UpdateNotifications(settingsDirectory, typeof(TrayApp).Assembly.GetName().Version,
             GitHubReleases.GetLatestAsync, () => !capturing && preferences == null && hotkeySettings == null && updateDialog == null && !menu.Visible, ShowUpdateNotification);
+        history.Initialize(settingsDirectory, ShowIssue);
         updateSetting.Checked = updates.Enabled;
         tray.BalloonTipShown += delegate { updates.ConfirmNotificationShown(); };
         tray.BalloonTipClosed += delegate { updates.CancelUnshownNotification(); };
@@ -411,12 +418,13 @@ internal sealed partial class TrayApp : ApplicationContext
     [DllImport("dwmapi.dll")]
     private static extern int DwmFlush();
 
-    private void Capture(bool region, bool repeat = false, bool active = false)
+    private async void Capture(bool region, bool repeat = false, bool active = false)
     {
         if (capturing || updateDialog != null || hotkeySettings != null)
             return;
 
         captureDelay.Stop();
+        if (!HasCapacity()) return;
         capturing = true;
         try
         {
@@ -430,10 +438,9 @@ internal sealed partial class TrayApp : ApplicationContext
             Screen[] screens = Screen.AllScreens;
             if (active)
             {
-                Rectangle bounds = Rectangle.Intersect(WindowTarget.ActiveBounds(), SystemInformation.VirtualScreen);
-                if (bounds.Width <= 0 || bounds.Height <= 0) { ShowIssue("Выбери окно для снимка."); return; }
-                using (var window = CaptureFrame.Grab(screens.Select(s => s.Bounds).ToArray(), bounds))
-                    CopyImage(window.Image);
+                var target = WindowTarget.Foreground();
+                if (target == null) { ShowIssue("Выбери окно для снимка."); return; }
+                await CaptureWindow(target, null, false);
                 return;
             }
             if (repeat)
@@ -453,20 +460,24 @@ internal sealed partial class TrayApp : ApplicationContext
             {
                 if (!region)
                 {
-                    CopyImage(frame.Image);
+                    CopyImage(frame.TakeImage());
                     return;
                 }
 
                 using (var overlay = new SelectionOverlay(frame, Screen.FromPoint(Cursor.Position).Bounds, editorSetting.Checked))
                 {
+                    overlay.IsolateWindow = true;
                     DialogResult completed = overlay.ShowDialog();
-                    if (completed != DialogResult.OK && completed != DialogResult.Yes)
+                    if (completed == DialogResult.Retry)
+                    {
+                        if (!await CaptureWindow(overlay.ChosenWindow,frame,editorSetting.Checked)) return;
+                    }
+                    else if (completed != DialogResult.OK && completed != DialogResult.Yes)
                         return;
 
                     if (completed == DialogResult.OK)
                     {
-                        using (Bitmap crop = overlay.CreateResult())
-                            CopyImage(crop);
+                        CopyEdited(overlay);
                     }
                     Rectangle bounds = overlay.Selection;
                     bounds.Offset(frame.Bounds.Location);
@@ -474,6 +485,10 @@ internal sealed partial class TrayApp : ApplicationContext
                     repeatItem.Enabled = true;
                 }
             }
+        }
+        catch (UnauthorizedAccessException)
+        {
+            ShowIssue("Windows не разрешила захват этого окна.");
         }
         catch (ExternalException)
         {
@@ -507,7 +522,7 @@ internal sealed partial class TrayApp : ApplicationContext
             {
                 if (recentArea.Matches(Screen.AllScreens))
                 {
-                    CopyImage(frame.Image);
+                    CopyImage(frame.TakeImage());
                     return;
                 }
             }
@@ -566,6 +581,7 @@ internal sealed partial class TrayApp : ApplicationContext
         }
 
         captureDelay.Stop();
+        if (!AllowExit()) return;
         DialogResult result;
         using (var dialog = new UpdateDialog(installation, icon))
         {
@@ -588,7 +604,10 @@ internal sealed partial class TrayApp : ApplicationContext
     {
         if (disposing)
         {
+            closing = true;
+            retry.Dispose();
             saving.GetAwaiter().GetResult();
+            history.Dispose();
             updates.Dispose();
             DismissNotice();
             activeShortcut.Dispose();

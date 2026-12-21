@@ -135,6 +135,15 @@ internal static class BuiltInUpdateTests
         File.WriteAllText(Path.Combine(settings, "updates.disabled"), "disabled");
         File.WriteAllText(Path.Combine(settings, "display.txt"), "test monitor");
         File.WriteAllText(Path.Combine(settings, "hotkeys.txt"), "131961\r\n131962\r\n");
+        File.WriteAllText(Path.Combine(settings, "hotkeys-v2.txt"), "196728\r\n196729\r\n196730\r\n");
+        File.WriteAllText(Path.Combine(settings, "region-editor.enabled"), "enabled");
+        File.WriteAllText(Path.Combine(settings, "updates-notified.txt"), "1.0.0.0");
+        Prefs.Load(settings);
+        Prefs.Current.TextTransparency = 37;
+        Prefs.Current.Theme = "Тёмная";
+        Prefs.Save();
+        var original = new System.Collections.Generic.Dictionary<string,string>();
+        foreach (var path in Directory.GetFiles(settings)) original.Add(path,UpdatePackage.HashOf(path));
         string target = Path.Combine(directory, Path.GetFileName(old));
         File.Copy(old, target);
         try
@@ -143,6 +152,7 @@ internal static class BuiltInUpdateTests
             Assert(File.ReadAllText(Path.Combine(settings, "updates.disabled")) == "disabled", "Updates setting changed.");
             Assert(File.ReadAllText(Path.Combine(settings, "display.txt")) == "test monitor", "Monitor setting changed.");
             Assert(File.ReadAllText(Path.Combine(settings, "hotkeys.txt")) == "131961\r\n131962\r\n", "Hotkeys changed.");
+            foreach (var file in original) Assert(UpdatePackage.HashOf(file.Key) == file.Value, "Changed " + file.Key);
             Console.WriteLine("PASS " + name);
         }
         finally

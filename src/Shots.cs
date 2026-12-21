@@ -8,23 +8,34 @@ using System.Windows.Forms;
 
 internal sealed class Shot
 {
-    private readonly byte[] png;
+    internal readonly byte[] png;
     public readonly string Label;
-    public int Length { get { return png.Length; } }
-    public Shot(byte[] bytes, Size size)
+    internal readonly Size Size;
+    internal byte[] Original, Marks;
+    internal bool HasCover;
+    public int Length { get { return png.Length + (Original == null ? 0 : Original.Length) + (Marks == null ? 0 : Marks.Length); } }
+    internal readonly DateTime Created;
+    internal bool SaveFailed;
+    internal bool IsPng { get { return png.Length > 8 && png[0] == 137 && png[1] == 80; } }
+    internal string Status = "";
+    public Shot(byte[] bytes, Size size, DateTime? captured = null)
     {
+        Size = size;
         png = bytes;
-        Label = DateTime.Now.ToString("HH:mm:ss") + "    " + size.Width + " × " + size.Height;
+        Created = captured ?? DateTime.Now;
+        Label = Created.ToString("HH:mm:ss") + "    " + size.Width + " × " + size.Height;
     }
-    public Bitmap Open()
+    public Bitmap Open() { return Decode(png); }
+    internal Bitmap OpenOriginal() { return Decode(Original ?? png); }
+    private static Bitmap Decode(byte[] bytes)
     {
-        using (var stream = new MemoryStream(png, false))
+        using (var stream = new MemoryStream(bytes, false))
         using (var decoded = new Bitmap(stream))
             return new Bitmap(decoded);
     }
     public override string ToString() { return Label; }
 
-    public static string Export(Bitmap image, string folder, string pattern, string format, DateTime now)
+    public static string Export(Bitmap image, string folder, string pattern, string format, DateTime now, byte[] encoded = null)
     {
         string name = pattern.Replace("{date}", now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture))
             .Replace("{time}", now.ToString("HH-mm-ss", CultureInfo.InvariantCulture)).Trim();
@@ -40,7 +51,8 @@ internal sealed class Shot
             using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536))
             {
                 created = true;
-                if (format == "WebP") WebpWriter.Save(image, stream);
+                if (encoded != null && extension == ".png") stream.Write(encoded,0,encoded.Length);
+                else if (format == "WebP") WebpWriter.Save(image, stream);
                 else image.Save(stream, format == "JPG" ? ImageFormat.Jpeg : ImageFormat.Png);
             }
             for (int i = 0; i < 10000; i++)
@@ -58,22 +70,51 @@ internal sealed class Shot
     }
 }
 
-internal sealed class ShotHistory
+internal sealed partial class ShotHistory : IDisposable
 {
     private readonly List<Shot> items = new List<Shot>();
     public IList<Shot> Items { get { return items.AsReadOnly(); } }
-    public void Add(Shot shot) { items.Insert(0, shot); Trim(); }
-    public void Remove(Shot shot) { items.Remove(shot); }
+    public void Add(Shot shot)
+    {
+        if (!Prefs.History || shot.Length > Budget || Expired(shot)) return;
+        items.Remove(shot);
+        items.Insert(0, shot);
+        Trim();
+    }
+
+    public void Remove(Shot shot)
+    {
+        if (items.Remove(shot)) Forget(shot);
+    }
+
+    public void Clear()
+    {
+        items.Clear();
+        Purge();
+    }
+
+    private static long Budget { get { return Prefs.Current.HistoryMiB * 1048576L; } }
+    private static bool Expired(Shot shot)
+    {
+        int days = Prefs.Current.HistoryDays;
+        return days > 0 && shot.Created.ToUniversalTime() <= DateTime.UtcNow.AddDays(-days);
+    }
+
     public void Trim()
     {
-        int bytes = 0, keep = 0;
-        while (Prefs.History && keep < items.Count && keep < Prefs.Limit)
+        long bytes = 0;
+        for (int i = 0; i < items.Count;)
         {
-            bytes += items[keep].Length;
-            if (bytes > 128 * 1024 * 1024) break;
-            keep++;
+            Shot shot = items[i];
+            if (!Prefs.History || i >= Prefs.Limit || Expired(shot) || bytes + shot.Length > Budget)
+                Remove(shot);
+            else
+            {
+                bytes += shot.Length;
+                i++;
+            }
         }
-        items.RemoveRange(keep, items.Count - keep);
+        SyncStore();
     }
 }
 
@@ -136,7 +177,7 @@ internal sealed class ShotNotice : Form
         AutoScaleDimensions = new SizeF(96, 96);
         ClientSize = new Size(398, 116);
         Font = regular;
-        if (Prefs.Preview)
+        if (Prefs.Preview && source != null)
         {
             var preview = new PictureBox { Bounds = new Rectangle(12, 10, 78, 54), SizeMode = PictureBoxSizeMode.Zoom };
             double ratio = Math.Min(156.0 / source.Width, 108.0 / source.Height);
@@ -144,9 +185,11 @@ internal sealed class ShotNotice : Form
             preview.Disposed += delegate { preview.Image.Dispose(); };
             Controls.Add(preview);
         }
-        int x = Prefs.Preview ? 102 : 14;
+        int x = Prefs.Preview && source != null ? 102 : 14;
         Controls.Add(new Label { Text = "Снимок скопирован", AutoSize = true, Location = new Point(x, 12), Font = strong });
-        Controls.Add(new Label { Text = shot.Label, AutoSize = true, Location = new Point(x, 37) });
+        var detail = new Label { Text = shot.Label + "\n" + shot.Status, AutoSize = true, Location = new Point(x, 34) };
+        Controls.Add(detail);
+        timer.Tick += delegate { detail.Text = shot.Label + "\n" + shot.Status; };
         var ocr = new Button { Text = "Текст", Bounds = new Rectangle(276, 10, 74, 30), AccessibleName = "Распознать текст" };
         ocr.Click += delegate { Close(); action("Распознать текст", shot); };
         Controls.Add(ocr);

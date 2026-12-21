@@ -68,6 +68,36 @@ internal static class TextModelTests
             Check(editor.TextAt(grab) != null, "Cancel drag");
             editor.SetText(box, "", Color.Red, true);
             Check(!editor.HitObject(grab), "Remove empty text");
+            editor.Undo();
+            editor.Tool = AnnotationTool.Arrow;
+            editor.Begin(new Point(185,55)); editor.Finish(new Point(260,100));
+            editor.Tool = AnnotationTool.Cover;
+            editor.Begin(new Point(50,150)); editor.Finish(new Point(80,172));
+            editor.Reframe(new Rectangle(30,35,310,175));
+            using (var source = editor.Snapshot())
+            using (var restored = new SelectionEditor(frame,new Rectangle(30,35,310,175)))
+            {
+                Check(source.HasCover,"Cover flag");
+                restored.Restore(source.Marks);
+                Check(restored.TextAt(grab) == editor.TextAt(grab),"Reopened caption");
+                using(var first=editor.CreateResult())
+                using(var second=restored.CreateResult())
+                    for(int y=0;y<first.Height;y++)
+                    for(int x=0;x<first.Width;x++)
+                        Check(first.GetPixel(x,y)==second.GetPixel(x,y),"Layer pixel mismatch");
+                var arrow = new Point(185,55);
+                restored.BeginSelection(arrow); restored.Finish(arrow);
+                restored.Restyle(Color.Green,8);
+                Check(restored.SelectedWidth==8 && restored.SelectedColor.G==128,"Restyle existing arrow");
+                restored.Undo(); restored.Redo();
+                restored.BeginSelection(arrow); restored.Finish(arrow);
+                restored.DeleteSelected();
+                Check(!restored.HitObject(arrow),"Delete reopened arrow");
+                restored.Undo();
+                Check(restored.HitObject(arrow),"Undo deletion");
+                restored.SetText(box,"После открытия",Color.Red,true);
+                Check(restored.TextAt(grab)=="После открытия","Edit reopened text");
+            }
         }
         Console.WriteLine("Text model tests passed.");
     }

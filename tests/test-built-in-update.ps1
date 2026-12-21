@@ -39,10 +39,10 @@ $sourceInstall = [IO.File]::ReadAllText((Join-Path $root 'src\UpdateInstallation
 [IO.File]::WriteAllText($isolatedInstall, $sourceInstall.Replace('ScreenClip.3BDC12', ('ScreenClip.Test.' + [guid]::NewGuid())), [Text.Encoding]::UTF8)
 $common = @(Get-ChildItem (Join-Path $root 'src') -Filter '*.cs' |
     Where-Object Name -NotIn 'Program.cs','UpdateInstallation.cs' | ForEach-Object FullName) + @($isolatedInstall)
-$old = Build-Fixture '0.11.0.0' 'old'
-$new = Build-Fixture '0.12.0.0' 'new'
-$broken = Build-Fixture '0.12.0.0' 'broken' 'REJECT_START'
-$stalled = Build-Fixture '0.12.0.0' 'stalled' 'STALL_START'
+$old = Build-Fixture '1.0.0.0' 'old'
+$new = Build-Fixture '1.1.0.0' 'new'
+$broken = Build-Fixture '1.1.0.0' 'broken' 'REJECT_START'
+$stalled = Build-Fixture '1.1.0.0' 'stalled' 'STALL_START'
 $runner = Join-Path $temp 'BuiltInUpdateTests.exe'
 $testSources = @('BuiltInUpdateTests.cs', 'UpdateNetworkTests.cs') | ForEach-Object { Join-Path $PSScriptRoot $_ }
 & $compiler @flags "/out:$runner" /main:BuiltInUpdateTests @common (Join-Path $root 'src\Program.cs') @testSources

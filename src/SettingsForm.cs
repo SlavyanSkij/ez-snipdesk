@@ -192,10 +192,20 @@ internal sealed class SettingsForm : Form
                 pane.Controls.Add(pattern);
                 break;
             case 7:
-                Toggle("Хранить историю снимков в памяти", o.History, v => o.History = v);
-                Note("История может содержать личные данные. После выхода из приложения она очищается.");
-                Note("Чтобы склеить страницу, сними область, прокрути вниз и нажми Ctrl+Shift+F11. Оставь не менее 10% совпадающих строк. В трее открой «История» и выбери склейку.");
+                var history = Toggle("Хранить историю снимков в памяти", o.History, null);
+                var persist = Toggle("Сохранять историю после выхода", o.PersistHistory, v => o.PersistHistory = v);
+                persist.Enabled = o.History;
+                history.Click += delegate
+                {
+                    persist.Enabled = o.History = history.Checked;
+                    if (!o.History) persist.Checked = o.PersistHistory = false;
+                    Save();
+                };
+                Note("История хранит оригиналы в памяти. При сохранении на диске Windows шифрует всю историю для твоей учётной записи. Снимки с плашками сохраняются на диске без слоёв.");
+                Note("Выключение сохранения удаляет историю с диска. Выключение истории также очищает её в памяти.");
                 Number("Максимум снимков", o.Limit, 1, 50, v => o.Limit = v);
+                Number("Лимит памяти, МиБ", o.HistoryMiB, 16, 512, v => o.HistoryMiB = v);
+                Number("Хранить дней (0 — без ограничения)", o.HistoryDays, 0, 365, v => o.HistoryDays = v);
                 break;
             case 8:
                 MenuToggle(updates, "Автоматически проверять обновления");
@@ -357,6 +367,12 @@ internal sealed class SettingsForm : Form
         catch (UnauthorizedAccessException) { Warn("Нет доступа к папке настроек. Изменения действуют до выхода."); }
     }
 
+    internal static bool StartupDisabled(object approval)
+    {
+        byte[] state = approval as byte[];
+        return state != null && state.Length >= 4 && BitConverter.ToUInt32(state, 0) == 3;
+    }
+
     private bool TryStartup(bool? set, out bool enabled)
     {
         enabled = false;
@@ -369,7 +385,18 @@ internal sealed class SettingsForm : Form
                 string command = "\"" + Application.ExecutablePath + "\"";
                 if (set == true) key.SetValue("EZ SnipDesk", command);
                 if (set == false && object.Equals(key.GetValue("EZ SnipDesk"), command)) key.DeleteValue("EZ SnipDesk", false);
-                enabled = object.Equals(key.GetValue("EZ SnipDesk"), command);
+                if (!object.Equals(key.GetValue(Brand.Name), command)) return true;
+                using (var approval = Registry.CurrentUser.OpenSubKey(
+                    @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run", set == true))
+                {
+                    // Respect Task Manager until the user explicitly switches startup back on.
+                    if (approval != null && StartupDisabled(approval.GetValue(Brand.Name)))
+                    {
+                        if (set != true) return true;
+                        approval.DeleteValue(Brand.Name, false);
+                    }
+                    enabled = true;
+                }
                 return true;
             }
         }

@@ -11,12 +11,17 @@ using System.Windows.Forms;
 internal static class CaptureTests
 {
     [STAThread]
-    private static void Main()
+    private static void Main(string[] args)
     {
         TestGeometry();
         TestRepeat();
         TestEditorExport();
         Application.EnableVisualStyles();
+        if (args.Contains("--synthetic"))
+        {
+            TestSyntheticScreens();
+            return;
+        }
         TestHotkeyRollback();
         Screen[] screens = Screen.AllScreens;
         using (var target = new Form { StartPosition = FormStartPosition.Manual,
@@ -105,14 +110,23 @@ internal static class CaptureTests
                     Mouse(overlay, "OnMouseUp", nextEnd);
                     Check(overlay.Selection == new Rectangle(next, new Size(140, 110)),
                         "A drag starting one pixel outside replaces the frame");
-                    Check(!((SelectionToolbar)overlay.Controls[0]).Items["undo"].Enabled,
-                        "Reselect clears old annotations");
+                    Check(((SelectionToolbar)overlay.Controls[0]).Items["undo"].Enabled, "Reselect is undoable");
+                    Key(overlay, Keys.Control | Keys.Z);
+                    Check(overlay.Selection.Size == new Size(260,155), "Restore previous frame");
+                    using (var result = overlay.CreateResult())
+                        Check(result.GetPixel(45,50).R > 160, "Restore ink");
+                    Key(overlay, Keys.Control | Keys.Y);
+                    Check(overlay.Selection.Location == next, "Redo frame");
 
                     Point outside = next - new Size(8, 8);
                     Mouse(overlay, "OnMouseDown", outside);
                     Mouse(overlay, "OnMouseUp", outside);
                     Check(overlay.Selection.IsEmpty && overlay.DialogResult == DialogResult.None,
                         "An outside click clears the selection and keeps the overlay open");
+                    Key(overlay, Keys.Control | Keys.Z);
+                    Check(overlay.Selection.Location == next,"Restore after click");
+                    Key(overlay, Keys.Control | Keys.Y);
+                    Check(overlay.Selection.IsEmpty,"Redo outside click");
                     Mouse(overlay, "OnMouseDown", first);
                     Mouse(overlay, "OnMouseUp", last);
                     Check(overlay.Selection == new Rectangle(first, new Size(240, 140)),
@@ -123,6 +137,40 @@ internal static class CaptureTests
             }
         }
         Console.WriteLine("Capture checks passed.");
+    }
+
+    private static void TestSyntheticScreens()
+    {
+        var left = new Rectangle(-1080,-316,1080,1920);
+        var right = new Rectangle(0,0,2560,1440);
+        Rectangle all = Rectangle.Union(left,right);
+        var bitmap = new Bitmap(all.Width, all.Height, PixelFormat.Format24bppRgb);
+        using (var g = Graphics.FromImage(bitmap))
+        {
+            g.Clear(Color.Black);
+            g.FillRectangle(Brushes.Teal,0,0,left.Width,left.Height);
+            g.FillRectangle(Brushes.White,left.Width,-left.Top,right.Width,right.Height);
+        }
+        using (var frame = (CaptureFrame)Activator.CreateInstance(typeof(CaptureFrame),
+            BindingFlags.NonPublic | BindingFlags.Instance, null, new object[]{all,bitmap},null))
+        using (var overlay = new SelectionOverlay(frame,right,true))
+        {
+            IntPtr handle = overlay.Handle;
+            Point start = new Point(left.Width-90,400);
+            Point end = start + new Size(240,140);
+            Mouse(overlay,"OnMouseDown",start);
+            TestRepaint(overlay,frame,start,end);
+            Mouse(overlay,"OnMouseUp",end);
+            using (var result = overlay.CreateResult())
+            {
+                Check(result.Size == new Size(240,140),"Mixed display selection");
+                Check(result.GetPixel(89,80).ToArgb()==Color.Teal.ToArgb() &&
+                      result.GetPixel(90,80).ToArgb()==Color.White.ToArgb(),"Seam at negative origin");
+            }
+            Key(overlay, Keys.Control | Keys.C);
+            Check(overlay.DialogResult==DialogResult.OK,"Accept with Ctrl+C");
+        }
+        Console.WriteLine("Synthetic display geometry, crop, editor, repeat, hotkey parsing and export passed.");
     }
 
     private static void TestRepaint(SelectionOverlay overlay, CaptureFrame frame, Point first, Point last)

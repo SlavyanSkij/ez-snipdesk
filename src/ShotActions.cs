@@ -2,6 +2,7 @@
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
@@ -46,7 +47,16 @@ internal sealed partial class TrayApp
         using (var form = new SettingsForm(editorSetting, updateSetting, screenChoice, OpenHotkeySettings, OpenUpdateDialog))
         {
             preferences = form;
-            form.OptionsChanged += history.Trim;
+            form.OptionsChanged += delegate
+            {
+                history.Trim();
+                if (!Prefs.History)
+                {
+                    DismissNotice();
+                    foreach (var shot in pendingShots) shot.Marks = shot.Original = null;
+                    RefreshHistory();
+                }
+            };
             form.Icon = icon;
             try { form.ShowDialog(); }
             finally { preferences = null; history.Trim(); DismissNotice(); }
@@ -58,10 +68,21 @@ internal sealed partial class TrayApp
         historyMenu.Visible = Prefs.History;
         historyMenu.Enabled = history.Items.Count > 0;
         while (historyMenu.DropDownItems.Count > 0) historyMenu.DropDownItems[0].Dispose();
+        if (history.Items.Count > 0) historyMenu.DropDownItems.Add("Открыть историю…", null, delegate
+        {
+            if (capturing) return;
+            using (var form = new HistoryForm(history) { Icon = icon })
+            {
+                capturing = true;
+                try { form.ShowDialog(); }
+                finally { capturing = false; }
+                if (form.DialogResult == DialogResult.OK && form.Selected != null) ShotAction(form.Command,form.Selected);
+            }
+        });
         if (history.Items.Count >= 2)
             historyMenu.DropDownItems.Add("Склеить два последних кадра прокрутки", null,
-                delegate { ShotAction("Склеить", history.Items[0]); });
-        foreach (Shot item in history.Items)
+                delegate { if (history.Items.Count >= 2) ShotAction("Склеить", history.Items[0]); });
+        foreach (Shot item in history.Items.Take(5))
         {
             var entry = new ToolStripMenuItem(item.Label);
             foreach (string command in new[] { "Копировать", "Редактировать", "Распознать текст", "Сохранить", "Закрепить", "Удалить" })
@@ -75,43 +96,48 @@ internal sealed partial class TrayApp
         if (notice != null) { notice.Close(); notice = null; }
     }
 
-    private void ShotAction(string command, Shot shot)
+    private async void ShotAction(string command, Shot shot)
     {
         if (capturing || hotkeySettings != null || updateDialog != null) return;
         captureDelay.Stop();
         DismissNotice();
+        if ((command == "Редактировать" || command == "Склеить") && !HasCapacity()) return;
         if (command == "Удалить") { history.Remove(shot); return; }
         capturing = true;
         try
         {
             if (command == "Распознать текст") { ReadText(shot); return; }
-            if (command == "Закрепить") { new PinnedShot(shot.Open()).Show(); return; }
+            if (command == "Закрепить") { new PinnedShot(await Task.Run(() => shot.Open())).Show(); return; }
             if (command == "Редактировать")
             {
-                using (var frame = CaptureFrame.FromImage(shot.Open()))
+                using (var frame = CaptureFrame.FromImage(await Task.Run(() => shot.OpenOriginal())))
                 using (var overlay = new SelectionOverlay(frame, Screen.FromPoint(Cursor.Position).Bounds, true))
                 {
-                    overlay.EditWholeImage();
+                    overlay.EditWholeImage(shot.Marks);
                     if (overlay.ShowDialog() == DialogResult.OK)
-                        using (var result = overlay.CreateResult()) CopyImage(result);
+                        CopyEdited(overlay);
                 }
                 return;
             }
-            using (var image = shot.Open())
+            uint sequence = ClipboardPayload.GetClipboardSequenceNumber();
+            if (command == "Копировать") { ++generation; retry.Cancel(); }
+            Shot prior = command == "Склеить" && history.Items.Count >= 2 ? history.Items[1] : null;
+            using (var image = await Task.Run(() => shot.Open()))
             {
                 if (command == "Склеить")
                 {
-                    using (var prior = history.Items[1].Open())
-                    using (var joined = Scrolling.Join(prior, image)) CopyImage(joined);
+                    if (prior == null) return;
+                    using (var first = await Task.Run(() => prior.Open()))
+                        CopyImage(await Task.Run(() => Scrolling.Join(first, image)), null, sequence);
                 }
                 else if (command == "Копировать")
                 {
-                    using (var png = new MemoryStream())
-                        Clipboard.SetDataObject(CreateImageData(image, png), true, 10, 50);
+                    if (!shot.IsPng) { ShowIssue("Ошибка PNG. Сохрани снимок в файл."); return; }
+                    Deliver(shot, await Task.Run(() => new ClipboardPayload(image, shot.png)), sequence, null);
                 }
                 else
                 {
-                    ScreenshotPng.Prompt(image, null);
+                    if (await ScreenshotPng.PromptAsync(image, null)) pendingShots.Remove(shot);
                 }
             }
         }
@@ -163,22 +189,84 @@ internal sealed partial class TrayApp
         }
     }
 
-    private void CopyImage(Bitmap image)
+    private bool HasCapacity()
     {
-        Shot shot = null;
-        using (var png = new MemoryStream())
+        if (inFlightBytes + savingBytes < 192L * 1024 * 1024 && pendingShots.Count + queued + preparing < 64 && pendingShots.Sum(x => (long)x.Length) < 192L * 1024 * 1024) return true;
+        ShowIssue("Сначала дождись сохранения или разбери нескопированные снимки в трее.");
+        return false;
+    }
+
+    private bool AllowExit()
+    {
+        if (capturing || preparing != 0 || queued != 0)
         {
-            Clipboard.SetDataObject(CreateImageData(image, png), true, 10, 50);
-            if (Prefs.History || Prefs.Notify || Prefs.AutoSave) shot = new Shot(png.ToArray(), image.Size);
+            ShowIssue("Дождись завершения обработки снимков.");
+            return false;
         }
-        if (Prefs.Sound) System.Media.SystemSounds.Asterisk.Play();
-        if (Prefs.History) history.Add(shot);
-        if (Prefs.AutoSave) SaveCopy(shot);
-        if (!Prefs.Notify) return;
-        DismissNotice();
-        notice = new ShotNotice(shot, ShotAction, image);
-        notice.FormClosed += delegate { notice = null; };
-        notice.Show();
+        retry.Cancel();
+        return pendingShots.Count == 0 || MessageBox.Show("В памяти остались снимки для восстановления. Закрыть программу и удалить их?",
+            Brand.Name, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+    }
+
+    private long inFlightBytes, savingBytes;
+    private int generation, preparing;
+    private bool closing;
+    private Task preparation = Task.FromResult(0);
+
+    private void CopyEdited(SelectionOverlay overlay)
+    {
+        Bitmap result = overlay.CreateResult();
+        EditSource source = null;
+        try { source = overlay.CaptureLayers(); }
+        catch (Exception) { ShowIssue("Разметка сохранена только на изображении."); }
+        CopyImage(result,source);
+    }
+
+    private async void CopyImage(Bitmap owned, EditSource source = null, uint? expectedSequence = null, bool visibleOnly = false)
+    {
+        int request = ++generation;
+        retry.Cancel();
+        uint sequence = expectedSequence ?? ClipboardPayload.GetClipboardSequenceNumber();
+        DateTime time = DateTime.Now;
+        int historyEpoch = history.Epoch;
+        bool remember = Prefs.History, save = Prefs.AutoSave;
+        string folder = Prefs.Folder, pattern = Prefs.Pattern, format = Prefs.Format;
+        long cost = (long)owned.Width * owned.Height * (source == null ? 4 : 8);
+        inFlightBytes += cost;
+        preparing++;
+        try
+        {
+            var work = PreparedShot.Queue(preparation, owned, Prefs.Notify, time, source);
+            preparation = work.ContinueWith(delegate(Task<PreparedShot> completed) {}, TaskScheduler.Default);
+            using (var job = await work)
+            {
+                if (closing) return;
+                Shot shot = job.Shot;
+                if (!Prefs.History || historyEpoch != history.Epoch) shot.Original = shot.Marks = null;
+                if (save) QueueSave(shot,folder,pattern,format);
+                if (remember && Prefs.History && historyEpoch == history.Epoch)
+                {
+                    try
+                    {
+                        history.Add(shot);
+                        if (history.Items.Contains(shot)) shot.Status += "В истории";
+                        else ShowIssue("Снимок превышает лимит истории.");
+                    }
+                    catch (Exception) { ShowIssue("Не удалось добавить снимок в историю."); }
+                }
+                if (visibleOnly && shot.Status.Length == 0) shot.Status = "Видимая часть окна";
+                if (request != generation || job.Payload == null)
+                {
+                    Recover(shot, request != generation ? "Есть более новый снимок." : "Ошибка подготовки буфера.");
+                    return;
+                }
+                Deliver(shot, job.Payload, sequence, job.Preview);
+                job.Payload = null;
+                job.Preview = null;
+            }
+        }
+        catch (Exception) { if (!closing) ShowIssue("Ошибка обработки снимка. Проверь доступную память."); }
+        finally { inFlightBytes -= cost; preparing--; }
     }
 
     private System.Threading.Tasks.Task saving = System.Threading.Tasks.Task.FromResult(0);
@@ -186,27 +274,40 @@ internal sealed partial class TrayApp
 
     private void SaveCopy(Shot shot)
     {
-        if (System.Threading.Interlocked.Increment(ref queued) > 4)
-        {
-            System.Threading.Interlocked.Decrement(ref queued);
-            ShowIssue("Снимок в буфере. Очередь автосохранения заполнена, файл не записан.");
-            return;
-        }
-        string folder = Prefs.Folder, pattern = Prefs.Pattern, format = Prefs.Format;
-        DateTime time = DateTime.Now;
+        QueueSave(shot, Prefs.Folder, Prefs.Pattern, Prefs.Format);
+    }
+
+    private void QueueSave(Shot shot, string folder, string pattern, string format)
+    {
+        queued++;
+        int length = shot.Length;
+        savingBytes += length;
+        DateTime time = shot.Created;
+        shot.Status = "Запись…  ";
         var ui = System.Threading.SynchronizationContext.Current;
         saving = saving.ContinueWith(delegate(System.Threading.Tasks.Task previous)
         {
+            bool saved = false;
             try
             {
-                using (var image = shot.Open()) Shot.Export(image, folder, pattern, format, time);
+                using (var image = format == "PNG" && shot.IsPng ? null : shot.Open())
+                    Shot.Export(image, folder, pattern, format, time, shot.IsPng ? shot.png : null);
+                saved = true;
             }
-            catch (Exception ex)
+            catch (Exception) { saved = false; }
+            if (ui != null) ui.Post(delegate
             {
-                string message = "Снимок в буфере, но файл не сохранён. " + ex.Message;
-                if (ui != null) ui.Post(delegate { if (tray.Visible) ShowIssue(message); }, null);
-            }
-            finally { System.Threading.Interlocked.Decrement(ref queued); }
+                queued--;
+                savingBytes -= length;
+                if (closing) return;
+                if (saved) shot.Status = shot.Status.Replace("Запись…", "Файл сохранён");
+                else
+                {
+                    shot.SaveFailed = true;
+                    shot.Status = "Ошибка записи";
+                    Recover(shot, "Автосохранение не удалось.");
+                }
+            }, null);
         }, System.Threading.Tasks.TaskScheduler.Default);
     }
 }

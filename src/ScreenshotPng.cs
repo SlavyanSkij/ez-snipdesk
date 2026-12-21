@@ -2,11 +2,12 @@ using System;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 internal static class ScreenshotPng
 {
-    public static bool Prompt(Bitmap image, IWin32Window owner)
+    public static async Task<bool> PromptAsync(Bitmap image, Form owner)
     {
         using (var dialog = new SaveFileDialog
         {
@@ -20,7 +21,16 @@ internal static class ScreenshotPng
             string extension = Path.GetExtension(dialog.FileName).ToLowerInvariant();
             if (extension != ".jpg" && extension != ".jpeg" && extension != ".png" && extension != ".webp")
                 throw new IOException("Выбери PNG, JPG или WebP.");
-            Save(image, dialog.FileName, extension == ".png" ? "PNG" : extension == ".webp" ? "WebP" : "JPG");
+            string path = dialog.FileName;
+            if (owner != null) { owner.Enabled = false; owner.UseWaitCursor = true; }
+            try
+            {
+                await Task.Run(() => Save(image, path, extension == ".png" ? "PNG" : extension == ".webp" ? "WebP" : "JPG"));
+            }
+            finally
+            {
+                if (owner != null && !owner.IsDisposed) { owner.Enabled = true; owner.UseWaitCursor = false; }
+            }
             return true;
         }
     }
